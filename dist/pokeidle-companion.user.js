@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokeIdle Companion — Grind & QoL
 // @namespace    https://pokeidle.io/
-// @version      1.1.0
+// @version      1.8.0
 // @description  Cura automática no Centro Pokémon, retorno à hunt, otimizador de XP, captura por alvo e treino de equipe para pokeidle.io
 // @match        https://pokeidle.io/app*
 // @match        https://www.pokeidle.io/app*
@@ -77,6 +77,9 @@
         : officialRaterFn
         ? officialRaterFn(p)
         : null;
+    const naColecao = Boolean(
+      p.naColecao || p.colecao || p.travado || gameState.lockedIds.has(String(p.id))
+    );
     return {
       id: p.id,
       speciesId: p.speciesId ?? null,
@@ -91,6 +94,9 @@
       ivs: p.ivs && typeof p.ivs === 'object' ? p.ivs : null,
       qualidade: p.qualidade ?? p.quality ?? null,
       nota,
+      naColecao,
+      anunciado: Boolean(p.anunciado),
+      ehTeste: Boolean(p.ehTeste),
     };
   };
 
@@ -101,12 +107,19 @@
       .sort((a, b) => Number(a.slot) - Number(b.slot));
     const teamDetails = teamRaw.map(compactPoke);
 
+    const collectionDetails = [];
     const teamSpeciesIds = new Set(teamDetails.map((p) => p.speciesId).filter((id) => id != null));
     const boxBestBySpecies = {};
 
-    if (teamSpeciesIds.size > 0) {
-      for (const p of all) {
-        if (!p || p.slot != null || !teamSpeciesIds.has(p.speciesId)) continue;
+    for (const p of all) {
+      if (!p || p.slot != null) continue;
+      const inCollection = Boolean(
+        p.naColecao || p.colecao || p.travado || gameState.lockedIds.has(String(p.id))
+      );
+      if (inCollection) {
+        collectionDetails.push(compactPoke(p));
+      }
+      if (teamSpeciesIds.size > 0 && teamSpeciesIds.has(p.speciesId)) {
         const c = compactPoke(p);
         const key = String(p.speciesId);
         const cur = boxBestBySpecies[key];
@@ -117,7 +130,7 @@
       }
     }
 
-    return { teamDetails, boxBestBySpecies };
+    return { teamDetails, collectionDetails, boxBestBySpecies };
   };
 
   // Fila ativa: { mode: 'heal_and_return' | 'go_center_only', stage: 'waiting_combat' | 'going_center' | 'healing' | 'returning', returnSlug, startedAt, lastSendAt, healedAt }
@@ -134,6 +147,7 @@
     centroLivreEm: 0,
     activeId: null,
     huntsLiberadas: [],
+    lockedIds: new Set(),
     pokemons: new Map(),
   };
 
@@ -180,7 +194,7 @@
 
   const emitState = (includeHunts = false) => {
     const hpInfo = computeTeamHpSummary();
-    const { teamDetails, boxBestBySpecies } = buildTeamAndBoxBest();
+    const { teamDetails, collectionDetails, boxBestBySpecies } = buildTeamAndBoxBest();
     const payload = {
       socketReady: Boolean(activeWs && activeWs.readyState === 1),
       hasState: gameState.hasState,
@@ -197,6 +211,7 @@
       teamAllDead: hpInfo.allDead,
       teamNeedsHeal: hpInfo.needsHeal,
       teamDetails,
+      collectionDetails,
       boxBestBySpecies,
       queue: getQueueSnapshot(),
     };
@@ -394,6 +409,9 @@
     if (Array.isArray(patch.huntsLiberadas)) {
       gameState.huntsLiberadas = patch.huntsLiberadas.map(String);
     }
+    if (Array.isArray(patch.automation?.pokemonTravado)) {
+      gameState.lockedIds = new Set(patch.automation.pokemonTravado.map(String));
+    }
 
     if (Array.isArray(patch.pokemons)) {
       gameState.pokemons = new Map();
@@ -580,6 +598,17 @@
     } else if (req.cmd === 'hunt.select' && req.slug) {
       const ok = sendToGameWs({ t: 'hunt.select', slug: String(req.slug) });
       emitToContent('__pih_cmd_ack', { cmd: 'hunt.select', slug: String(req.slug), ok });
+    } else if (req.cmd === 'team.active' && req.pokemonId != null) {
+      const ok = sendToGameWs({ t: 'team.active', pokemonId: req.pokemonId });
+      emitToContent('__pih_cmd_ack', { cmd: 'team.active', pokemonId: req.pokemonId, ok });
+    } else if (req.cmd === 'team.move' && req.pokemonId != null) {
+      const slotVal = req.slot == null ? null : Number(req.slot);
+      const ok = sendToGameWs({ t: 'team.move', pokemonId: req.pokemonId, slot: slotVal });
+      emitToContent('__pih_cmd_ack', { cmd: 'team.move', pokemonId: req.pokemonId, slot: slotVal, ok });
+    } else if (req.cmd === 'colecao.mover' && req.pokemonId != null) {
+      const para = String(req.para || 'depot');
+      const ok = sendToGameWs({ t: 'colecao.mover', pokemonId: req.pokemonId, para });
+      emitToContent('__pih_cmd_ack', { cmd: 'colecao.mover', pokemonId: req.pokemonId, para, ok });
     }
   });
 })();
@@ -587,7 +616,7 @@
 
 window.addEventListener('DOMContentLoaded', () => {
 /**
- * PokeIdle Companion — Grind & QoL v1.1.0
+ * PokeIdle Companion — Grind & QoL v1.8.0
  * Gerado automaticamente por src/build.mjs
  */
 (() => {
@@ -811,6 +840,11 @@ const DEFAULT_CONFIG = {
     rescueHpPct: 45,
     minTrainHpPct: 75,
     autoEvolve: false,
+    autoStoreDuplicates: false,
+    duplicateCriterion: 'rank', // 'rank' | 'iv' | 'level' | 'potencia'
+    duplicateScope: 'team', // 'team' | 'collection' | 'both'
+    duplicateProtectShiny: true,
+    duplicateKeepCount: 1,
   },
   extras: {
     autoDailyPass: true,
@@ -3498,6 +3532,266 @@ async function tickAutoEvolve(ctx) {
   });
 }
 
+// --- src/modules/duplicate-keeper.js ---
+const pauseMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const DUPLICATE_CRITERIA = {
+  rank: 'Melhor Rank / Nota',
+  iv: 'Maior IV (%)',
+  level: 'Maior Nível',
+  potencia: 'Maior Potência',
+};
+
+function getSpeciesKey(pk) {
+  if (!pk) return '';
+  if (pk.speciesId != null && pk.speciesId !== '') return `sp:${pk.speciesId}`;
+  const norm = normalizeText(pk.nome || pk.name || '');
+  return norm ? `nm:${norm}` : '';
+}
+
+function getMetricVector(pk, criterion) {
+  const rated = ratePokemonStats(pk);
+  const rankScore = rated.score != null ? rated.score : rated.ivPct != null ? rated.ivPct : 0;
+  const ivTotal = rated.ivTotal != null ? rated.ivTotal : 0;
+  const level = Number(pk.level) || 1;
+  const potencia = rated.potencia != null ? rated.potencia : 1;
+  const nota = rated.nota != null ? rated.nota : 0;
+
+  if (criterion === 'iv') {
+    return [ivTotal, rankScore, nota, level, potencia];
+  }
+  if (criterion === 'level') {
+    return [level, rankScore, ivTotal, nota, potencia];
+  }
+  if (criterion === 'potencia') {
+    return [potencia, rankScore, ivTotal, nota, level];
+  }
+  // default: 'rank'
+  return [rankScore, nota, ivTotal, potencia, level];
+}
+function comparePokemonsByCriterion(a, b, criterion = 'rank') {
+  const va = getMetricVector(a, criterion);
+  const vb = getMetricVector(b, criterion);
+  for (let i = 0; i < va.length; i++) {
+    if (vb[i] !== va[i]) return vb[i] - va[i];
+  }
+  return String(a?.id ?? '').localeCompare(String(b?.id ?? ''));
+}
+
+function formatMetricSummary(pk, criterion) {
+  const rated = ratePokemonStats(pk);
+  if (criterion === 'level') return `Nv ${pk.level || 1}`;
+  if (criterion === 'iv') return rated.ivPct != null ? `IV ${rated.ivPct}%` : `Nv ${pk.level || 1}`;
+  if (criterion === 'potencia') return `P${rated.potencia || 1} · Rank ${rated.rank}`;
+  return `Rank ${rated.rank}${rated.nota != null ? ` (${rated.nota.toFixed(2)})` : ''}`;
+}
+
+/**
+ * Planeja quais Pokémon repetidos devem ser guardados (enviados ao Depósito),
+ * mantendo sempre o(s) mais forte(s) conforme o critério escolhido.
+ */
+function planDuplicateStorage({
+  teamDetails = [],
+  collectionDetails = [],
+  activeId = null,
+  options = {},
+} = {}) {
+  const scope = options.scope || 'team';
+  const criterion = options.criterion || 'rank';
+  const keepCount = Math.max(1, Math.floor(Number(options.keepCount) || 1));
+  const protectShiny = options.protectShiny !== false;
+
+  const actions = [];
+
+  // 1. Repetidos na Equipe (6 slots) -> tirar os mais fracos do time (team.move slot: null)
+  if (scope === 'team' || scope === 'both') {
+    const teamList = Array.isArray(teamDetails) ? teamDetails.filter((p) => p && p.id != null) : [];
+    const groups = new Map();
+    for (const pk of teamList) {
+      const key = getSpeciesKey(pk);
+      if (!key) continue;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(pk);
+    }
+
+    let remainingTeamCount = teamList.length;
+    let remainingAliveCount = teamList.filter((p) => p.hp == null || Number(p.hp) > 0).length;
+    const removedIds = new Set();
+
+    for (const group of groups.values()) {
+      if (group.length <= keepCount) continue;
+      const sorted = [...group].sort((a, b) => comparePokemonsByCriterion(a, b, criterion));
+      const keptBest = sorted[0];
+      const candidates = sorted.slice(keepCount);
+
+      for (const pk of candidates) {
+        if (protectShiny && pk.shiny) continue;
+        if (pk.anunciado || pk.ehTeste) continue;
+
+        // Nunca deixar a equipe vazia nem remover o último Pokémon vivo do time
+        if (remainingTeamCount <= 1) continue;
+        const isAlive = pk.hp == null || Number(pk.hp) > 0;
+        if (isAlive && remainingAliveCount <= 1) continue;
+
+        let switchActiveTo = null;
+        if (activeId != null && String(pk.id) === String(activeId)) {
+          const replacement =
+            (keptBest && (keptBest.hp == null || Number(keptBest.hp) > 0) ? keptBest : null) ||
+            teamList.find(
+              (t) =>
+                String(t.id) !== String(pk.id) &&
+                !removedIds.has(String(t.id)) &&
+                (t.hp == null || Number(t.hp) > 0)
+            ) ||
+            keptBest;
+          if (!replacement || String(replacement.id) === String(pk.id)) continue;
+          switchActiveTo = replacement.id;
+        }
+
+        removedIds.add(String(pk.id));
+        remainingTeamCount -= 1;
+        if (isAlive) remainingAliveCount -= 1;
+
+        actions.push({
+          kind: 'team_to_depot',
+          pokemon: pk,
+          keptBest,
+          switchActiveTo,
+          reason: `${formatMetricSummary(pk, criterion)} < ${formatMetricSummary(keptBest, criterion)}`,
+        });
+      }
+    }
+  }
+
+  // 2. Repetidos na Coleção -> mover os mais fracos para o Depósito (colecao.mover para: 'depot')
+  if (scope === 'collection' || scope === 'both') {
+    const colList = Array.isArray(collectionDetails)
+      ? collectionDetails.filter((p) => p && p.id != null && p.slot == null)
+      : [];
+    const groups = new Map();
+    for (const pk of colList) {
+      const key = getSpeciesKey(pk);
+      if (!key) continue;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(pk);
+    }
+
+    for (const group of groups.values()) {
+      if (group.length <= keepCount) continue;
+      const sorted = [...group].sort((a, b) => comparePokemonsByCriterion(a, b, criterion));
+      const keptBest = sorted[0];
+      const candidates = sorted.slice(keepCount);
+
+      for (const pk of candidates) {
+        if (protectShiny && pk.shiny) continue;
+        if (pk.anunciado || pk.ehTeste) continue;
+
+        actions.push({
+          kind: 'collection_to_depot',
+          pokemon: pk,
+          keptBest,
+          switchActiveTo: null,
+          reason: `${formatMetricSummary(pk, criterion)} < ${formatMetricSummary(keptBest, criterion)}`,
+        });
+      }
+    }
+  }
+
+  return {
+    actions,
+    totalDuplicates: actions.length,
+  };
+}
+function getPendingDuplicateCount(ctx) {
+  const { config, state } = ctx;
+  const plan = planDuplicateStorage({
+    teamDetails: state.bridge?.teamDetails || [],
+    collectionDetails: state.bridge?.collectionDetails || [],
+    activeId: state.bridge?.activeId ?? null,
+    options: {
+      scope: config.team.duplicateScope || 'team',
+      criterion: config.team.duplicateCriterion || 'rank',
+      keepCount: config.team.duplicateKeepCount || 1,
+      protectShiny: config.team.duplicateProtectShiny !== false,
+    },
+  });
+  return plan.totalDuplicates;
+}
+async function runDuplicateStorage(ctx, { force = false } = {}) {
+  const { config, state, dom, sendBridgeCmd } = ctx;
+  if (!state.alive) return { moved: 0 };
+  if (!force && (config.paused || !config.team.autoStoreDuplicates)) return { moved: 0 };
+  if (state.duplicateRunBusy) return { moved: 0 };
+
+  const now = Date.now();
+  if (!force && now - (state.lastDuplicateRunAt || 0) < 12000) return { moved: 0 };
+  if (!force && (dom.isInSpecialArena() || state.shinyOnScreen || state.bridge?.queue?.active)) {
+    return { moved: 0 };
+  }
+
+  if (!state.bridge?.socketReady || !state.bridge?.hasState) {
+    if (force) {
+      ctx.setNote('Aguardando dados da conta — dê F5 (1x) para sincronizar.');
+    }
+    return { moved: 0 };
+  }
+
+  const plan = planDuplicateStorage({
+    teamDetails: state.bridge.teamDetails || [],
+    collectionDetails: state.bridge.collectionDetails || [],
+    activeId: state.bridge.activeId ?? null,
+    options: {
+      scope: config.team.duplicateScope || 'team',
+      criterion: config.team.duplicateCriterion || 'rank',
+      keepCount: config.team.duplicateKeepCount || 1,
+      protectShiny: config.team.duplicateProtectShiny !== false,
+    },
+  });
+
+  if (plan.actions.length === 0) {
+    if (force) {
+      ctx.setNote('Nenhum Pokémon repetido mais fraco para guardar.');
+    }
+    return { moved: 0 };
+  }
+
+  state.duplicateRunBusy = true;
+  state.lastDuplicateRunAt = now;
+  let moved = 0;
+
+  try {
+    const batch = plan.actions.slice(0, 6);
+    for (const act of batch) {
+      if (!state.alive) break;
+      if (act.kind === 'team_to_depot') {
+        if (act.switchActiveTo != null) {
+          sendBridgeCmd({ cmd: 'team.active', pokemonId: act.switchActiveTo });
+          await pauseMs(240);
+        }
+        sendBridgeCmd({ cmd: 'team.move', pokemonId: act.pokemon.id, slot: null });
+      } else if (act.kind === 'collection_to_depot') {
+        sendBridgeCmd({ cmd: 'colecao.mover', pokemonId: act.pokemon.id, para: 'depot' });
+      }
+      moved += 1;
+      state.stats.duplicatesStored = (state.stats.duplicatesStored || 0) + 1;
+      const where = act.kind === 'team_to_depot' ? 'Equipe → Depósito' : 'Coleção → Depósito';
+      ctx.pushEvent(
+        'ok',
+        `📦 Guardou ${act.pokemon.nome} Nv ${act.pokemon.level} (${where}: ${act.reason})`
+      );
+      await pauseMs(220);
+    }
+
+    if (moved > 0) {
+      ctx.setNote(`📦 ${moved} Pokémon repetido(s) mais fraco(s) guardado(s)!`);
+    }
+  } finally {
+    state.duplicateRunBusy = false;
+    ctx.renderHud?.();
+  }
+
+  return { moved };
+}
+
 // --- src/modules/extras-qol.js ---
 function applyEcoMode(doc, enabled) {
   const existing = doc.getElementById(ECO_STYLE_ID);
@@ -4736,6 +5030,41 @@ function createHudController(ctx) {
                 <span class="state"></span>
               </div>
             </div>
+
+            <div class="card">
+              <div class="card-title">
+                <span>📦 Guardar Repetidos Mais Fracos</span>
+                <span id="lbl-dup-count">0 repetidos</span>
+              </div>
+              <div class="tog" id="tog-auto-dup">
+                <span>Guardar repetidos automaticamente</span>
+                <span class="state"></span>
+              </div>
+              <div class="grid2">
+                <div class="field">
+                  <label>Manter o melhor por:</label>
+                  <select id="sel-dup-criterion">
+                    <option value="rank">Melhor Rank / Nota</option>
+                    <option value="iv">Maior IV (%)</option>
+                    <option value="level">Maior Nível</option>
+                    <option value="potencia">Maior Potência</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label>Onde limpar:</label>
+                  <select id="sel-dup-scope">
+                    <option value="team">Só da Equipe</option>
+                    <option value="both">Equipe + Coleção</option>
+                    <option value="collection">Só da Coleção</option>
+                  </select>
+                </div>
+              </div>
+              <div class="tog" id="tog-dup-shiny">
+                <span>✨ Nunca guardar Shinies</span>
+                <span class="state"></span>
+              </div>
+              <button class="btn sm primary" id="btn-run-dup">📦 Guardar Repetidos Agora</button>
+            </div>
           </div>
 
           <!-- ABA 4: EXTRAS / AVANÇADO -->
@@ -5002,6 +5331,19 @@ function createHudController(ctx) {
       ctx.saveConfig();
     });
     q('#tog-auto-evolve').addEventListener('click', () => toggleBool(config.team, 'autoEvolve'));
+    q('#tog-auto-dup').addEventListener('click', () => toggleBool(config.team, 'autoStoreDuplicates'));
+    q('#sel-dup-criterion').addEventListener('change', (e) => {
+      config.team.duplicateCriterion = e.target.value || 'rank';
+      ctx.saveConfig();
+      render();
+    });
+    q('#sel-dup-scope').addEventListener('change', (e) => {
+      config.team.duplicateScope = e.target.value || 'team';
+      ctx.saveConfig();
+      render();
+    });
+    q('#tog-dup-shiny').addEventListener('click', () => toggleBool(config.team, 'duplicateProtectShiny'));
+    q('#btn-run-dup').addEventListener('click', () => void runDuplicateStorage(ctx, { force: true }));
 
     // ABA 4: Extras
     q('#tog-daily-pass').addEventListener('click', () => toggleBool(config.extras, 'autoDailyPass'));
@@ -5310,6 +5652,12 @@ function createHudController(ctx) {
     setVal('#inp-team-cap', config.team.targetLevelCap);
     setVal('#inp-rescue-hp', config.team.rescueHpPct);
     setToggleVisual('#tog-auto-evolve', config.team.autoEvolve);
+    setToggleVisual('#tog-auto-dup', config.team.autoStoreDuplicates);
+    setVal('#sel-dup-criterion', config.team.duplicateCriterion || 'rank');
+    setVal('#sel-dup-scope', config.team.duplicateScope || 'team');
+    setToggleVisual('#tog-dup-shiny', config.team.duplicateProtectShiny !== false);
+    const dupCount = getPendingDuplicateCount(ctx);
+    q('#lbl-dup-count').textContent = dupCount === 1 ? '1 repetido' : `${dupCount} repetidos`;
 
     // Aba 4
     setToggleVisual('#tog-daily-pass', config.extras.autoDailyPass);
@@ -5412,6 +5760,8 @@ function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.documen
     logObserver: null,
     lastTeamSwapAt: 0,
     nextEvolveCheckAt: 0,
+    lastDuplicateRunAt: 0,
+    duplicateRunBusy: false,
     lastPreyCheckAt: 0,
     visitedTopCatch: [],
     queueIndex: 0,
@@ -5431,6 +5781,7 @@ function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.documen
       teamAllDead: false,
       teamNeedsHeal: false,
       teamDetails: [],
+      collectionDetails: [],
       boxBestBySpecies: {},
       combatLeftMs: 0,
       queue: null,
@@ -5443,6 +5794,7 @@ function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.documen
       shiniesSeen: 0,
       teamSwaps: 0,
       evolutions: 0,
+      duplicatesStored: 0,
     },
   };
 
@@ -5550,6 +5902,7 @@ function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.documen
     if ('teamAllDead' in data) state.bridge.teamAllDead = Boolean(data.teamAllDead);
     if ('teamNeedsHeal' in data) state.bridge.teamNeedsHeal = Boolean(data.teamNeedsHeal);
     if (Array.isArray(data.teamDetails)) state.bridge.teamDetails = data.teamDetails;
+    if (Array.isArray(data.collectionDetails)) state.bridge.collectionDetails = data.collectionDetails;
     if (data.boxBestBySpecies && typeof data.boxBestBySpecies === 'object') {
       state.bridge.boxBestBySpecies = data.boxBestBySpecies;
     }
@@ -5725,12 +6078,13 @@ function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.documen
     }, 1800)
   );
 
-  // Loop médio (5s): rotação de equipe e evolução
+  // Loop médio (5s): rotação de equipe, evolução e guardar repetidos
   state.timers.push(
     setInterval(() => {
       if (!state.alive) return;
       tickTeamRotation(ctx);
       void tickAutoEvolve(ctx);
+      void runDuplicateStorage(ctx, { force: false });
     }, 5000)
   );
 

@@ -66,6 +66,9 @@
         : officialRaterFn
         ? officialRaterFn(p)
         : null;
+    const naColecao = Boolean(
+      p.naColecao || p.colecao || p.travado || gameState.lockedIds.has(String(p.id))
+    );
     return {
       id: p.id,
       speciesId: p.speciesId ?? null,
@@ -80,6 +83,9 @@
       ivs: p.ivs && typeof p.ivs === 'object' ? p.ivs : null,
       qualidade: p.qualidade ?? p.quality ?? null,
       nota,
+      naColecao,
+      anunciado: Boolean(p.anunciado),
+      ehTeste: Boolean(p.ehTeste),
     };
   };
 
@@ -90,12 +96,19 @@
       .sort((a, b) => Number(a.slot) - Number(b.slot));
     const teamDetails = teamRaw.map(compactPoke);
 
+    const collectionDetails = [];
     const teamSpeciesIds = new Set(teamDetails.map((p) => p.speciesId).filter((id) => id != null));
     const boxBestBySpecies = {};
 
-    if (teamSpeciesIds.size > 0) {
-      for (const p of all) {
-        if (!p || p.slot != null || !teamSpeciesIds.has(p.speciesId)) continue;
+    for (const p of all) {
+      if (!p || p.slot != null) continue;
+      const inCollection = Boolean(
+        p.naColecao || p.colecao || p.travado || gameState.lockedIds.has(String(p.id))
+      );
+      if (inCollection) {
+        collectionDetails.push(compactPoke(p));
+      }
+      if (teamSpeciesIds.size > 0 && teamSpeciesIds.has(p.speciesId)) {
         const c = compactPoke(p);
         const key = String(p.speciesId);
         const cur = boxBestBySpecies[key];
@@ -106,7 +119,7 @@
       }
     }
 
-    return { teamDetails, boxBestBySpecies };
+    return { teamDetails, collectionDetails, boxBestBySpecies };
   };
 
   // Fila ativa: { mode: 'heal_and_return' | 'go_center_only', stage: 'waiting_combat' | 'going_center' | 'healing' | 'returning', returnSlug, startedAt, lastSendAt, healedAt }
@@ -123,6 +136,7 @@
     centroLivreEm: 0,
     activeId: null,
     huntsLiberadas: [],
+    lockedIds: new Set(),
     pokemons: new Map(),
   };
 
@@ -169,7 +183,7 @@
 
   const emitState = (includeHunts = false) => {
     const hpInfo = computeTeamHpSummary();
-    const { teamDetails, boxBestBySpecies } = buildTeamAndBoxBest();
+    const { teamDetails, collectionDetails, boxBestBySpecies } = buildTeamAndBoxBest();
     const payload = {
       socketReady: Boolean(activeWs && activeWs.readyState === 1),
       hasState: gameState.hasState,
@@ -186,6 +200,7 @@
       teamAllDead: hpInfo.allDead,
       teamNeedsHeal: hpInfo.needsHeal,
       teamDetails,
+      collectionDetails,
       boxBestBySpecies,
       queue: getQueueSnapshot(),
     };
@@ -383,6 +398,9 @@
     if (Array.isArray(patch.huntsLiberadas)) {
       gameState.huntsLiberadas = patch.huntsLiberadas.map(String);
     }
+    if (Array.isArray(patch.automation?.pokemonTravado)) {
+      gameState.lockedIds = new Set(patch.automation.pokemonTravado.map(String));
+    }
 
     if (Array.isArray(patch.pokemons)) {
       gameState.pokemons = new Map();
@@ -569,6 +587,17 @@
     } else if (req.cmd === 'hunt.select' && req.slug) {
       const ok = sendToGameWs({ t: 'hunt.select', slug: String(req.slug) });
       emitToContent('__pih_cmd_ack', { cmd: 'hunt.select', slug: String(req.slug), ok });
+    } else if (req.cmd === 'team.active' && req.pokemonId != null) {
+      const ok = sendToGameWs({ t: 'team.active', pokemonId: req.pokemonId });
+      emitToContent('__pih_cmd_ack', { cmd: 'team.active', pokemonId: req.pokemonId, ok });
+    } else if (req.cmd === 'team.move' && req.pokemonId != null) {
+      const slotVal = req.slot == null ? null : Number(req.slot);
+      const ok = sendToGameWs({ t: 'team.move', pokemonId: req.pokemonId, slot: slotVal });
+      emitToContent('__pih_cmd_ack', { cmd: 'team.move', pokemonId: req.pokemonId, slot: slotVal, ok });
+    } else if (req.cmd === 'colecao.mover' && req.pokemonId != null) {
+      const para = String(req.para || 'depot');
+      const ok = sendToGameWs({ t: 'colecao.mover', pokemonId: req.pokemonId, para });
+      emitToContent('__pih_cmd_ack', { cmd: 'colecao.mover', pokemonId: req.pokemonId, para, ok });
     }
   });
 })();

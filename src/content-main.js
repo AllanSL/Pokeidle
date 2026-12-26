@@ -6,6 +6,7 @@ import { tickCenterRecovery } from './modules/center-recovery.js';
 import { tickTelemetry, computeLiveMetrics, tickAutoAdvanceHunt } from './modules/xp-grind.js';
 import { ensureCaptureObservers, handleTargetCaptured } from './modules/target-capture.js';
 import { tickTeamRotation, tickAutoEvolve } from './modules/team-trainer.js';
+import { runDuplicateStorage } from './modules/duplicate-keeper.js';
 import { tickDailyPass, tickFreePrey, applyEcoMode } from './modules/extras-qol.js';
 import { loadSpeciesTypeCatalog } from './modules/hunt-advisor.js';
 import { createHudController } from './ui/hud.js';
@@ -54,6 +55,8 @@ export function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.
     logObserver: null,
     lastTeamSwapAt: 0,
     nextEvolveCheckAt: 0,
+    lastDuplicateRunAt: 0,
+    duplicateRunBusy: false,
     lastPreyCheckAt: 0,
     visitedTopCatch: [],
     queueIndex: 0,
@@ -73,6 +76,7 @@ export function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.
       teamAllDead: false,
       teamNeedsHeal: false,
       teamDetails: [],
+      collectionDetails: [],
       boxBestBySpecies: {},
       combatLeftMs: 0,
       queue: null,
@@ -85,6 +89,7 @@ export function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.
       shiniesSeen: 0,
       teamSwaps: 0,
       evolutions: 0,
+      duplicatesStored: 0,
     },
   };
 
@@ -192,6 +197,7 @@ export function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.
     if ('teamAllDead' in data) state.bridge.teamAllDead = Boolean(data.teamAllDead);
     if ('teamNeedsHeal' in data) state.bridge.teamNeedsHeal = Boolean(data.teamNeedsHeal);
     if (Array.isArray(data.teamDetails)) state.bridge.teamDetails = data.teamDetails;
+    if (Array.isArray(data.collectionDetails)) state.bridge.collectionDetails = data.collectionDetails;
     if (data.boxBestBySpecies && typeof data.boxBestBySpecies === 'object') {
       state.bridge.boxBestBySpecies = data.boxBestBySpecies;
     }
@@ -367,12 +373,13 @@ export function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.
     }, 1800)
   );
 
-  // Loop médio (5s): rotação de equipe e evolução
+  // Loop médio (5s): rotação de equipe, evolução e guardar repetidos
   state.timers.push(
     setInterval(() => {
       if (!state.alive) return;
       tickTeamRotation(ctx);
       void tickAutoEvolve(ctx);
+      void runDuplicateStorage(ctx, { force: false });
     }, 5000)
   );
 

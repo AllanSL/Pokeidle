@@ -224,6 +224,11 @@ export const DEFAULT_CONFIG = {
     rescueHpPct: 45,
     minTrainHpPct: 75,
     autoEvolve: false,
+    autoStoreDuplicates: false,
+    duplicateCriterion: 'rank', // 'rank' | 'iv' | 'level' | 'potencia'
+    duplicateScope: 'team', // 'team' | 'collection' | 'both'
+    duplicateProtectShiny: true,
+    duplicateKeepCount: 1,
   },
   extras: {
     autoDailyPass: true,

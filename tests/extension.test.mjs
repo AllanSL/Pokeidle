@@ -27,6 +27,7 @@ import { chooseNextTeamPokemon, evaluateEvolutionDialogRows } from '../src/modul
 import { computeLiveMetrics, scoreHuntMetrics, createSessionRecord } from '../src/modules/xp-grind.js';
 import { rankHuntsForPokemon, calcMatchupAmp } from '../src/modules/hunt-advisor.js';
 import { ratePokemonStats, compareWithBoxBest, meetsMinRank } from '../src/modules/pokemon-rater.js';
+import { planDuplicateStorage } from '../src/modules/duplicate-keeper.js';
 import { createDomHelpers } from '../src/dom/readers.js';
 
 test('utils: parseNumber, parseLevel e extração de espécie de caídos', () => {
@@ -268,7 +269,7 @@ test('Treino de Equipe & Telemetria & Bundles dist/*', () => {
   assert.ok(selectRecoveryCandidate([{ regionName: 'Rota 1', areaLevel: 3, title: 'Pidgey', labelText: 'Nv 3', signature: 'r1' }], { pokeLevel: 5 }));
 
   const manifest = JSON.parse(fs.readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
-  assert.equal(manifest.version, '1.7.1');
+  assert.equal(manifest.version, '1.8.0');
 
   for (const rel of ['dist/page-bridge.js', 'dist/content-early.js', 'dist/content.js', 'dist/pokeidle-companion.user.js']) {
     const code = fs.readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8');
@@ -623,4 +624,54 @@ test('Captura por Alvo com Rank Mínimo: ignora Rank C e só para quando captura
   assert.equal(fakeCtx.config.capture.targetCapturedCount, 1);
   assert.equal(fakeCtx.config.capture.targetModeEnabled, false);
   assert.equal(fakeCtx.config.capture.autoCatchEnabled, false);
+});
+
+test('Guardar Repetidos Mais Fracos: respeita critério (Rank, IV, Nível, Potência), protege Shinies e troca ativo antes de guardar', () => {
+  const team = [
+    // Dois Bulbasaurs: id 1 tem nível alto (29) mas Rank C; id 2 tem nível menor (14) mas Rank S e IV alto
+    { id: 1, speciesId: 1, nome: 'Bulbasaur', level: 29, slot: 0, hp: 90, maxHp: 90, iv: 60, potencia: 1, nota: 1.15, shiny: false },
+    { id: 2, speciesId: 1, nome: 'Bulbasaur', level: 14, slot: 1, hp: 50, maxHp: 50, iv: 162, potencia: 3, nota: 2.45, shiny: false },
+    // Dois Magikarps: id 3 é fraco mas SHINY (deve ser protegido!), id 4 é normal mais forte
+    { id: 3, speciesId: 129, nome: 'Magikarp', level: 5, slot: 2, hp: 20, maxHp: 20, iv: 40, potencia: 1, nota: 0.9, shiny: true },
+    { id: 4, speciesId: 129, nome: 'Magikarp', level: 12, slot: 3, hp: 40, maxHp: 40, iv: 120, potencia: 2, nota: 1.8, shiny: false },
+  ];
+
+  // Critério 'rank': guarda Bulbasaur id 1 (Rank C) e troca ativo para id 2 (Rank S); NÃO guarda Magikarp Shiny!
+  const byRank = planDuplicateStorage({
+    teamDetails: team,
+    activeId: 1,
+    options: { scope: 'team', criterion: 'rank', protectShiny: true },
+  });
+  assert.equal(byRank.totalDuplicates, 1);
+  assert.equal(byRank.actions[0].kind, 'team_to_depot');
+  assert.equal(byRank.actions[0].pokemon.id, 1);
+  assert.equal(byRank.actions[0].keptBest.id, 2);
+  assert.equal(byRank.actions[0].switchActiveTo, 2, 'Deve trocar o Pokémon ativo antes de remover do time');
+
+  // Critério 'level': mantém Bulbasaur id 1 (Nv 29) e guarda id 2 (Nv 14)
+  const byLevel = planDuplicateStorage({
+    teamDetails: team,
+    activeId: 1,
+    options: { scope: 'team', criterion: 'level', protectShiny: true },
+  });
+  assert.equal(byLevel.totalDuplicates, 1);
+  assert.equal(byLevel.actions[0].pokemon.id, 2);
+  assert.equal(byLevel.actions[0].keptBest.id, 1);
+  assert.equal(byLevel.actions[0].switchActiveTo, null);
+
+  // Critério 'iv' + scope 'collection': move repetido mais fraco da Coleção para o Depósito
+  const collection = [
+    { id: 101, speciesId: 25, nome: 'Pikachu', level: 10, slot: null, naColecao: true, iv: 155, potencia: 2, nota: 2.1, shiny: false },
+    { id: 102, speciesId: 25, nome: 'Pikachu', level: 18, slot: null, naColecao: true, iv: 88, potencia: 1, nota: 1.4, shiny: false },
+  ];
+  const byColIv = planDuplicateStorage({
+    teamDetails: team,
+    collectionDetails: collection,
+    activeId: 1,
+    options: { scope: 'collection', criterion: 'iv', protectShiny: true },
+  });
+  assert.equal(byColIv.totalDuplicates, 1);
+  assert.equal(byColIv.actions[0].kind, 'collection_to_depot');
+  assert.equal(byColIv.actions[0].pokemon.id, 102);
+  assert.equal(byColIv.actions[0].keptBest.id, 101);
 });

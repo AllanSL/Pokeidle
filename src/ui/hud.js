@@ -4,6 +4,7 @@ import { HUD_CSS } from './hud-styles.js';
 import { computeLiveMetrics, goQuickBestXpHunt, benchmarkBestXpHunt, goToRecommendedSlug } from '../modules/xp-grind.js';
 import { rankHuntsForPokemon, getSpeciesCatalogSize } from '../modules/hunt-advisor.js';
 import { ratePokemonStats, compareWithBoxBest } from '../modules/pokemon-rater.js';
+import { getPendingDuplicateCount, runDuplicateStorage } from '../modules/duplicate-keeper.js';
 import { applyEcoMode, tickDailyPass, tickFreePrey, hopTopCatchRoute, goNextManualQueueHunt } from '../modules/extras-qol.js';
 import { tickCenterRecovery } from '../modules/center-recovery.js';
 
@@ -266,6 +267,41 @@ export function createHudController(ctx) {
                 <span>Auto-Evoluir Seguro (sem Shiny Stone)</span>
                 <span class="state"></span>
               </div>
+            </div>
+
+            <div class="card">
+              <div class="card-title">
+                <span>📦 Guardar Repetidos Mais Fracos</span>
+                <span id="lbl-dup-count">0 repetidos</span>
+              </div>
+              <div class="tog" id="tog-auto-dup">
+                <span>Guardar repetidos automaticamente</span>
+                <span class="state"></span>
+              </div>
+              <div class="grid2">
+                <div class="field">
+                  <label>Manter o melhor por:</label>
+                  <select id="sel-dup-criterion">
+                    <option value="rank">Melhor Rank / Nota</option>
+                    <option value="iv">Maior IV (%)</option>
+                    <option value="level">Maior Nível</option>
+                    <option value="potencia">Maior Potência</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label>Onde limpar:</label>
+                  <select id="sel-dup-scope">
+                    <option value="team">Só da Equipe</option>
+                    <option value="both">Equipe + Coleção</option>
+                    <option value="collection">Só da Coleção</option>
+                  </select>
+                </div>
+              </div>
+              <div class="tog" id="tog-dup-shiny">
+                <span>✨ Nunca guardar Shinies</span>
+                <span class="state"></span>
+              </div>
+              <button class="btn sm primary" id="btn-run-dup">📦 Guardar Repetidos Agora</button>
             </div>
           </div>
 
@@ -533,6 +569,19 @@ export function createHudController(ctx) {
       ctx.saveConfig();
     });
     q('#tog-auto-evolve').addEventListener('click', () => toggleBool(config.team, 'autoEvolve'));
+    q('#tog-auto-dup').addEventListener('click', () => toggleBool(config.team, 'autoStoreDuplicates'));
+    q('#sel-dup-criterion').addEventListener('change', (e) => {
+      config.team.duplicateCriterion = e.target.value || 'rank';
+      ctx.saveConfig();
+      render();
+    });
+    q('#sel-dup-scope').addEventListener('change', (e) => {
+      config.team.duplicateScope = e.target.value || 'team';
+      ctx.saveConfig();
+      render();
+    });
+    q('#tog-dup-shiny').addEventListener('click', () => toggleBool(config.team, 'duplicateProtectShiny'));
+    q('#btn-run-dup').addEventListener('click', () => void runDuplicateStorage(ctx, { force: true }));
 
     // ABA 4: Extras
     q('#tog-daily-pass').addEventListener('click', () => toggleBool(config.extras, 'autoDailyPass'));
@@ -841,6 +890,12 @@ export function createHudController(ctx) {
     setVal('#inp-team-cap', config.team.targetLevelCap);
     setVal('#inp-rescue-hp', config.team.rescueHpPct);
     setToggleVisual('#tog-auto-evolve', config.team.autoEvolve);
+    setToggleVisual('#tog-auto-dup', config.team.autoStoreDuplicates);
+    setVal('#sel-dup-criterion', config.team.duplicateCriterion || 'rank');
+    setVal('#sel-dup-scope', config.team.duplicateScope || 'team');
+    setToggleVisual('#tog-dup-shiny', config.team.duplicateProtectShiny !== false);
+    const dupCount = getPendingDuplicateCount(ctx);
+    q('#lbl-dup-count').textContent = dupCount === 1 ? '1 repetido' : `${dupCount} repetidos`;
 
     // Aba 4
     setToggleVisual('#tog-daily-pass', config.extras.autoDailyPass);
