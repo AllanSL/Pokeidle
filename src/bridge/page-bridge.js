@@ -174,6 +174,7 @@
       socketReady: Boolean(activeWs && activeWs.readyState === 1),
       hasState: gameState.hasState,
       level: gameState.level,
+      activeId: gameState.activeId,
       huntSlug: gameState.huntSlug,
       lastActiveHuntSlug: gameState.lastActiveHuntSlug,
       noCentro: Boolean(gameState.noCentro),

@@ -609,7 +609,27 @@ function createDomHelpers(doc = globalThis.document, win = globalThis.window, ge
 
   const getActivePokemon = () => {
     const card = $(SEL.ativoCard);
-    if (!card || !isVisible(card)) return null;
+    if (!card || !isVisible(card)) {
+      // Fallback para modo Pocket / ULTRA Economia (quando #ativo-card está oculto)
+      const b = getBridge();
+      const team = b?.teamDetails || [];
+      if (team.length > 0) {
+        const pk = team.find((p) => b.activeId != null && String(p.id) === String(b.activeId)) || team[0];
+        if (pk) {
+          const hpPercent = pk.hp != null && pk.maxHp ? Math.round((pk.hp / pk.maxHp) * 100) : 100;
+          return {
+            name: pk.nome || 'Pokémon',
+            level: pk.level || 1,
+            types: [],
+            power: null,
+            hpCurrent: pk.hp,
+            hpMax: pk.maxHp,
+            hpPercent,
+          };
+        }
+      }
+      return null;
+    }
 
     const nameEl = $(SEL.ativoNome, card);
     const lvEl = $(SEL.ativoLv, card);
@@ -3605,6 +3625,9 @@ const HUD_CSS = `
 const INLINE_STYLE_ID = 'pih-inline-badges-style';
 const BADGE_CLASS = 'pih-inline-badge';
 
+let isMutating = false;
+const overlayObservers = new Map(); // key -> { node, observer }
+
 const INLINE_CSS = `
   .${BADGE_CLASS} {
     display: inline-flex;
@@ -3642,10 +3665,48 @@ function ensureInlineStyles(doc) {
   style.textContent = INLINE_CSS;
   (doc.head || doc.documentElement).appendChild(style);
 }
+
+function disconnectOverlayObservers() {
+  for (const entry of overlayObservers.values()) {
+    try {
+      entry.observer.disconnect();
+    } catch {
+      // ignore
+    }
+  }
+  overlayObservers.clear();
+}
+
+function ensureObserverOn(key, node, onChange) {
+  if (typeof MutationObserver !== 'function') return;
+  const existing = overlayObservers.get(key);
+  if (existing?.node === node) return;
+  if (existing) {
+    try {
+      existing.observer.disconnect();
+    } catch {
+      // ignore
+    }
+    overlayObservers.delete(key);
+  }
+  if (!node) return;
+  const observer = new MutationObserver(() => {
+    if (isMutating) return;
+    onChange();
+  });
+  observer.observe(node, { childList: true, subtree: true });
+  overlayObservers.set(key, { node, observer });
+}
 function clearGameOverlays(doc) {
+  disconnectOverlayObservers();
   if (!doc) return;
-  doc.querySelectorAll(`.${BADGE_CLASS}`).forEach((el) => el.remove());
-  doc.getElementById(INLINE_STYLE_ID)?.remove();
+  isMutating = true;
+  try {
+    doc.querySelectorAll(`.${BADGE_CLASS}`).forEach((el) => el.remove());
+    doc.getElementById(INLINE_STYLE_ID)?.remove();
+  } finally {
+    isMutating = false;
+  }
 }
 
 function buildTooltip(rated, boxTip) {
@@ -3689,8 +3750,8 @@ function removeBadge(hostEl, slotKey) {
 }
 
 /**
- * Injeta e atualiza selos de Rank (S+..D) na barra da equipe (#time), no Pokémon ativo (#ativo-card)
- * e o multiplicador de dano na barra da hunt (#hud-hunt) do próprio jogo.
+ * Injeta e mantém estáveis (via MutationObserver síncrono antes do repaint) os selos de Rank (S+..D)
+ * na barra da equipe (#time), no Pokémon ativo (#ativo-card) e o multiplicador ao lado de #hud-hunt.
  */
 function syncGameOverlays(ctx) {
   const { config, state, dom } = ctx;
@@ -3702,112 +3763,127 @@ function syncGameOverlays(ctx) {
     return;
   }
 
-  ensureInlineStyles(doc);
+  if (isMutating) return;
+  isMutating = true;
 
-  const bridgeTeam = state.bridge?.teamDetails || [];
-  const boxBestMap = state.bridge?.boxBestBySpecies || {};
+  try {
+    ensureInlineStyles(doc);
 
-  // 1) Selos de Rank na lista lateral da equipe do jogo (#time .poke-linha)
-  const teamRows = dom.$$(`${SEL.teamList} ${SEL.teamRow}`);
-  teamRows.forEach((row, idx) => {
-    const rowId = row.getAttribute('data-id') || '';
-    const detail =
-      bridgeTeam.find((b) => rowId && String(b.id) === String(rowId)) ||
-      bridgeTeam[idx] ||
-      null;
-    const host = dom.$(SEL.teamRowName, row) || dom.$(SEL.teamRowInfo, row) || row;
+    const timeContainer = dom.$(SEL.teamList);
+    const activeCard = dom.$(SEL.ativoCard);
+    const hudHuntEl = dom.$(SEL.hudHunt);
 
-    if (!detail) {
-      removeBadge(host, 'rank');
-      removeBadge(host, 'box');
-      return;
-    }
+    // Liga MutationObservers para reinserir instantaneamente se o jogo redesenhar o HTML durante o combate (0 flicker!)
+    const reSync = () => syncGameOverlays(ctx);
+    ensureObserverOn('time', timeContainer, reSync);
+    ensureObserverOn('ativo', activeCard, reSync);
+    if (hudHuntEl) ensureObserverOn('hunt', hudHuntEl, reSync);
 
-    const rated = ratePokemonStats(detail);
-    const boxTip =
-      detail.speciesId != null
-        ? compareWithBoxBest(detail, boxBestMap[String(detail.speciesId)])
-        : null;
+    const bridgeTeam = state.bridge?.teamDetails || [];
+    const boxBestMap = state.bridge?.boxBestBySpecies || {};
 
-    if (rated && rated.score != null) {
-      upsertBadge(doc, host, 'rank', {
-        text: rated.rank,
-        cls: rated.tierClass,
-        title: buildTooltip(rated, boxTip),
-      });
-    } else {
-      removeBadge(host, 'rank');
-    }
+    // 1) Selos de Rank na lista lateral da equipe do jogo (#time .poke-linha)
+    const teamRows = dom.$$(`${SEL.teamList} ${SEL.teamRow}`);
+    teamRows.forEach((row, idx) => {
+      const rowId = row.getAttribute('data-id') || '';
+      const detail =
+        bridgeTeam.find((b) => rowId && String(b.id) === String(rowId)) ||
+        bridgeTeam[idx] ||
+        null;
+      const host = dom.$(SEL.teamRowName, row) || dom.$(SEL.teamRowInfo, row) || row;
 
-    if (boxTip) {
-      upsertBadge(doc, host, 'box', {
-        text: '★Box',
-        cls: 'box-tip',
-        title: boxTip.text,
-      });
-    } else {
-      removeBadge(host, 'box');
-    }
-  });
-
-  // 2) Selo de Rank + IV% no card do Pokémon Ativo (#ativo-card .ativo-nome)
-  const activeCard = dom.$(SEL.ativoCard);
-  if (activeCard) {
-    const activeHost = dom.$(SEL.ativoNome, activeCard) || activeCard;
-    const activeRowId = dom.$(SEL.teamRowActive)?.getAttribute('data-id') || '';
-    const activeDetail =
-      bridgeTeam.find((b) => activeRowId && String(b.id) === String(activeRowId)) ||
-      bridgeTeam[0] ||
-      null;
-    const rated = activeDetail ? ratePokemonStats(activeDetail) : null;
-    if (rated && rated.score != null) {
-      const ivTxt = rated.ivPct != null ? ` ${rated.ivPct}%` : '';
-      const boxTip =
-        activeDetail.speciesId != null
-          ? compareWithBoxBest(activeDetail, boxBestMap[String(activeDetail.speciesId)])
-          : null;
-      upsertBadge(doc, activeHost, 'active-rank', {
-        text: `${rated.rank}${ivTxt}`,
-        cls: rated.tierClass,
-        title: buildTooltip(rated, boxTip),
-      });
-    } else {
-      removeBadge(activeHost, 'active-rank');
-    }
-  }
-
-  // 3) Multiplicador elemental da Hunt atual como irmão logo após #hud-hunt (sem alterar textContent de #hud-hunt!)
-  const hudHuntEl = dom.$(SEL.hudHunt);
-  if (hudHuntEl && hudHuntEl.parentElement) {
-    const parent = hudHuntEl.parentElement;
-    const currentSlug = state.bridge?.huntSlug;
-    const huntObj = currentSlug ? (state.bridge?.hunts || []).find((h) => h.slug === currentSlug) : null;
-    const activePoke = dom.getActivePokemon();
-
-    if (huntObj && activePoke && !state.bridge?.noCentro) {
-      const ev = evaluateHuntForPokemon(huntObj, activePoke, {
-        focusMode: config.grind.focusMode,
-        preferTypeAdvantage: true,
-      });
-      const cls = ev.offMult >= 2 ? 'mult-good' : ev.offMult < 1 ? 'mult-bad' : 'mult-ok';
-      const title = `Dano do seu ${activePoke.name} nesta hunt: ${ev.offMult}× (dano recebido: ${ev.defMult}×)`;
-      const text = `${ev.offMult}×`;
-      const sig = `${text}|${cls}|${title}`;
-      let badge = parent.querySelector(`.${BADGE_CLASS}[data-pih-slot="hunt-mult"]`);
-      if (!badge || badge.dataset.pihSig !== sig) {
-        if (!badge) {
-          badge = doc.createElement('span');
-          badge.dataset.pihSlot = 'hunt-mult';
-          hudHuntEl.insertAdjacentElement('afterend', badge);
-        }
-        badge.className = `${BADGE_CLASS} ${cls}`;
-        badge.textContent = text;
-        badge.title = title;
-        badge.dataset.pihSig = sig;
+      if (!detail) {
+        removeBadge(host, 'rank');
+        removeBadge(host, 'box');
+        return;
       }
-    } else {
-      removeBadge(parent, 'hunt-mult');
+
+      const rated = ratePokemonStats(detail);
+      const boxTip =
+        detail.speciesId != null
+          ? compareWithBoxBest(detail, boxBestMap[String(detail.speciesId)])
+          : null;
+
+      if (rated && rated.score != null) {
+        upsertBadge(doc, host, 'rank', {
+          text: rated.rank,
+          cls: rated.tierClass,
+          title: buildTooltip(rated, boxTip),
+        });
+      } else {
+        removeBadge(host, 'rank');
+      }
+
+      if (boxTip) {
+        upsertBadge(doc, host, 'box', {
+          text: '★Box',
+          cls: 'box-tip',
+          title: boxTip.text,
+        });
+      } else {
+        removeBadge(host, 'box');
+      }
+    });
+
+    // 2) Selo de Rank + IV% no card do Pokémon Ativo (#ativo-card .ativo-nome)
+    if (activeCard) {
+      const activeHost = dom.$(SEL.ativoNome, activeCard) || activeCard;
+      const activeRowId = dom.$(SEL.teamRowActive)?.getAttribute('data-id') || '';
+      const activeDetail =
+        bridgeTeam.find((b) => activeRowId && String(b.id) === String(activeRowId)) ||
+        bridgeTeam[0] ||
+        null;
+      const rated = activeDetail ? ratePokemonStats(activeDetail) : null;
+      if (rated && rated.score != null) {
+        const ivTxt = rated.ivPct != null ? ` ${rated.ivPct}%` : '';
+        const boxTip =
+          activeDetail.speciesId != null
+            ? compareWithBoxBest(activeDetail, boxBestMap[String(activeDetail.speciesId)])
+            : null;
+        upsertBadge(doc, activeHost, 'active-rank', {
+          text: `${rated.rank}${ivTxt}`,
+          cls: rated.tierClass,
+          title: buildTooltip(rated, boxTip),
+        });
+      } else {
+        removeBadge(activeHost, 'active-rank');
+      }
     }
+
+    // 3) Multiplicador elemental da Hunt atual como irmão logo após #hud-hunt (sem alterar textContent de #hud-hunt!)
+    if (hudHuntEl && hudHuntEl.parentElement) {
+      const parent = hudHuntEl.parentElement;
+      const currentSlug = state.bridge?.huntSlug;
+      const huntObj = currentSlug ? (state.bridge?.hunts || []).find((h) => h.slug === currentSlug) : null;
+      const activePoke = dom.getActivePokemon();
+
+      if (huntObj && activePoke && !state.bridge?.noCentro) {
+        const ev = evaluateHuntForPokemon(huntObj, activePoke, {
+          focusMode: config.grind.focusMode,
+          preferTypeAdvantage: true,
+        });
+        const cls = ev.offMult >= 2 ? 'mult-good' : ev.offMult < 1 ? 'mult-bad' : 'mult-ok';
+        const title = `Dano do seu ${activePoke.name} nesta hunt: ${ev.offMult}× (dano recebido: ${ev.defMult}×)`;
+        const text = `${ev.offMult}×`;
+        const sig = `${text}|${cls}|${title}`;
+        let badge = parent.querySelector(`.${BADGE_CLASS}[data-pih-slot="hunt-mult"]`);
+        if (!badge || badge.dataset.pihSig !== sig) {
+          if (!badge) {
+            badge = doc.createElement('span');
+            badge.dataset.pihSlot = 'hunt-mult';
+            hudHuntEl.insertAdjacentElement('afterend', badge);
+          }
+          badge.className = `${BADGE_CLASS} ${cls}`;
+          badge.textContent = text;
+          badge.title = title;
+          badge.dataset.pihSig = sig;
+        }
+      } else {
+        removeBadge(parent, 'hunt-mult');
+      }
+    }
+  } finally {
+    isMutating = false;
   }
 }
 
@@ -4872,6 +4948,7 @@ function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.documen
     state.bridge.socketReady = Boolean(data.socketReady);
     if (data.hasState) state.bridge.hasState = true;
     if (data.level != null) state.bridge.level = data.level;
+    if (data.activeId !== undefined) state.bridge.activeId = data.activeId;
     if ('huntSlug' in data) state.bridge.huntSlug = data.huntSlug;
     if (data.lastActiveHuntSlug) {
       state.bridge.lastActiveHuntSlug = data.lastActiveHuntSlug;

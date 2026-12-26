@@ -178,6 +178,7 @@ export function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.
     state.bridge.socketReady = Boolean(data.socketReady);
     if (data.hasState) state.bridge.hasState = true;
     if (data.level != null) state.bridge.level = data.level;
+    if (data.activeId !== undefined) state.bridge.activeId = data.activeId;
     if ('huntSlug' in data) state.bridge.huntSlug = data.huntSlug;
     if (data.lastActiveHuntSlug) {
       state.bridge.lastActiveHuntSlug = data.lastActiveHuntSlug;

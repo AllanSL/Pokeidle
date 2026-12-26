@@ -108,7 +108,27 @@ export function createDomHelpers(doc = globalThis.document, win = globalThis.win
 
   const getActivePokemon = () => {
     const card = $(SEL.ativoCard);
-    if (!card || !isVisible(card)) return null;
+    if (!card || !isVisible(card)) {
+      // Fallback para modo Pocket / ULTRA Economia (quando #ativo-card está oculto)
+      const b = getBridge();
+      const team = b?.teamDetails || [];
+      if (team.length > 0) {
+        const pk = team.find((p) => b.activeId != null && String(p.id) === String(b.activeId)) || team[0];
+        if (pk) {
+          const hpPercent = pk.hp != null && pk.maxHp ? Math.round((pk.hp / pk.maxHp) * 100) : 100;
+          return {
+            name: pk.nome || 'Pokémon',
+            level: pk.level || 1,
+            types: [],
+            power: null,
+            hpCurrent: pk.hp,
+            hpMax: pk.maxHp,
+            hpPercent,
+          };
+        }
+      }
+      return null;
+    }
 
     const nameEl = $(SEL.ativoNome, card);
     const lvEl = $(SEL.ativoLv, card);
