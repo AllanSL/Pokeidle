@@ -26,7 +26,7 @@ import {
 import { chooseNextTeamPokemon, evaluateEvolutionDialogRows } from '../src/modules/team-trainer.js';
 import { computeLiveMetrics, scoreHuntMetrics, createSessionRecord } from '../src/modules/xp-grind.js';
 import { rankHuntsForPokemon, calcMatchupAmp } from '../src/modules/hunt-advisor.js';
-import { ratePokemonStats, compareWithBoxBest } from '../src/modules/pokemon-rater.js';
+import { ratePokemonStats, compareWithBoxBest, meetsMinRank } from '../src/modules/pokemon-rater.js';
 import { createDomHelpers } from '../src/dom/readers.js';
 
 test('utils: parseNumber, parseLevel e extração de espécie de caídos', () => {
@@ -268,7 +268,7 @@ test('Treino de Equipe & Telemetria & Bundles dist/*', () => {
   assert.ok(selectRecoveryCandidate([{ regionName: 'Rota 1', areaLevel: 3, title: 'Pidgey', labelText: 'Nv 3', signature: 'r1' }], { pokeLevel: 5 }));
 
   const manifest = JSON.parse(fs.readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
-  assert.equal(manifest.version, '1.6.0');
+  assert.equal(manifest.version, '1.7.0');
 
   for (const rel of ['dist/page-bridge.js', 'dist/content-early.js', 'dist/content.js', 'dist/pokeidle-companion.user.js']) {
     const code = fs.readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8');
@@ -577,4 +577,50 @@ test('Avaliador de Rank/IV: classifica S+ até D e detecta exemplar melhor guard
   const tip = compareWithBoxBest({ id: 2, iv: 39, nota: 0.95 }, bomNoBox);
   assert.ok(tip, 'Deve avisar que existe um Magikarp muito melhor no Box');
   assert.equal(tip.rank, 'S');
+});
+
+test('Captura por Alvo com Rank Mínimo: ignora Rank C e só para quando capturar Rank >= A', async () => {
+  assert.equal(meetsMinRank('C', 'A'), false);
+  assert.equal(meetsMinRank('A', 'A'), true);
+  assert.equal(meetsMinRank('S+', 'S'), true);
+
+  const fakeCtx = {
+    config: {
+      paused: false,
+      capture: {
+        autoCatchEnabled: true,
+        targetModeEnabled: true,
+        targetSpecies: 'Abra',
+        targetOnlyCatch: true,
+        targetGoalCount: 1,
+        targetCapturedCount: 0,
+        targetMinRank: 'A',
+        targetOnComplete: 'stop_capture',
+      },
+    },
+    state: { manualCenterHold: false, lastTargetCaptureTs: 0, lastTargetCaptureName: '' },
+    dom: { playTone: () => {}, playChime: async () => {}, findClickableByText: () => null },
+    saveConfig: () => {},
+    pushEvent: () => {},
+    setNote: () => {},
+    renderHud: () => {},
+  };
+
+  // 1) Evento simples do #hud-log (sem stats) não pode parar quando há filtro de Rank
+  const fromLog = await handleTargetCaptured(fakeCtx, 'Abra', null);
+  assert.equal(fromLog, false);
+  assert.equal(fakeCtx.config.capture.targetCapturedCount, 0);
+
+  // 2) Captura um Abra Rank C -> não conta e continua caçando!
+  const rankC = await handleTargetCaptured(fakeCtx, 'Abra', { id: 10, nome: 'Abra', iv: 65, nota: 1.25 });
+  assert.equal(rankC, false);
+  assert.equal(fakeCtx.config.capture.targetCapturedCount, 0);
+  assert.equal(fakeCtx.config.capture.autoCatchEnabled, true);
+
+  // 3) Captura um Abra Rank S -> passa no filtro (>= A), conclui meta e desliga a captura!
+  const rankS = await handleTargetCaptured(fakeCtx, 'Abra', { id: 11, nome: 'Abra', iv: 155, nota: 2.45 });
+  assert.equal(rankS, true);
+  assert.equal(fakeCtx.config.capture.targetCapturedCount, 1);
+  assert.equal(fakeCtx.config.capture.targetModeEnabled, false);
+  assert.equal(fakeCtx.config.capture.autoCatchEnabled, false);
 });

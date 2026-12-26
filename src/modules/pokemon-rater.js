@@ -1,4 +1,14 @@
 export const MAX_TOTAL_IV = 186; // 6 stats × 31
+export const RANK_ORDER = ['D', 'C', 'B', 'A', 'S', 'S+'];
+
+export function meetsMinRank(actualRank, minRank) {
+  if (!minRank || minRank === 'any') return true;
+  const aIdx = RANK_ORDER.indexOf(actualRank);
+  const mIdx = RANK_ORDER.indexOf(minRank);
+  if (mIdx === -1) return true;
+  if (aIdx === -1) return false;
+  return aIdx >= mIdx;
+}
 
 /**
  * Extrai a soma total de IVs (0..186) e os 6 IVs individuais quando disponíveis.

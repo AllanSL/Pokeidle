@@ -486,11 +486,13 @@
           stateChanged = true;
           emitToContent('__pih_battle_ev', { kind: 'hunt', slug: ev.slug || '', nome: ev.nome || '' });
         } else if (ev.k === 'capturado' && ev.pokemon) {
+          const cap = compactPoke(ev.pokemon);
           emitToContent('__pih_battle_ev', {
             kind: 'capturado',
-            species: String(ev.pokemon.nome || ''),
-            level: Number(ev.pokemon.level) || 1,
-            shiny: Boolean(ev.pokemon.shiny),
+            species: cap.nome,
+            level: cap.level,
+            shiny: cap.shiny,
+            pokemon: cap,
           });
         }
       }

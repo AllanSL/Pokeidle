@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "PokeIdle Companion — Grind & QoL",
   "short_name": "PokeIdle QoL",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "description": "Refina o modo idle do pokeidle.io: cura na Enfermeira e retorno automático do Centro Pokémon, otimizador de XP, captura de alvo com parada e treino de equipe.",
   "permissions": [
     "storage"

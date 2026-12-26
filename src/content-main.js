@@ -314,7 +314,7 @@ export function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.
       if (data.shiny) {
         ctx.pushEvent('shiny', `✨ SHINY CAPTURADO: ${data.species} (Nv ${data.level})!`);
       }
-      void handleTargetCaptured(ctx, data.species);
+      void handleTargetCaptured(ctx, data.species, data.pokemon || null);
     }
   };
 

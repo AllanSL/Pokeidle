@@ -215,6 +215,7 @@ export const DEFAULT_CONFIG = {
     targetOnlyCatch: true,
     targetGoalCount: 1,
     targetCapturedCount: 0,
+    targetMinRank: 'any', // 'any' | 'B' | 'A' | 'S' | 'S+'
     targetOnComplete: 'stop_capture', // 'stop_capture' | 'pause_all' | 'go_center'
   },
   team: {

@@ -7,6 +7,7 @@ import {
   parseTargetSpeciesList,
   parseCombatLogEntry,
 } from '../core/utils.js';
+import { ratePokemonStats, meetsMinRank } from './pokemon-rater.js';
 
 const BALL_KEY_TO_IDX = { poke: 0, great: 1, super: 2, ultra: 3, beast: 4 };
 
@@ -105,33 +106,55 @@ function selectBestBallInDom(ctx, targetBtn) {
   }
 }
 
-export async function handleTargetCaptured(ctx, speciesName) {
+export async function handleTargetCaptured(ctx, speciesName, capturedPokemon = null) {
   const { config, state, dom } = ctx;
   if (!config.capture.targetModeEnabled) return false;
   const targets = parseTargetSpeciesList(config.capture.targetSpecies);
   if (targets.length === 0) return false;
   if (!matchesTargetSpecies(speciesName, targets)) return false;
 
+  const minRank = config.capture.targetMinRank || 'any';
+
+  // Se há filtro de Rank mínimo, só avalia eventos vindos com os dados completos do Pokémon (ponte),
+  // evitando que o log simples (#hud-log, sem IVs) dispare parada num Rank fraco.
+  if (minRank !== 'any' && !capturedPokemon) {
+    return false;
+  }
+
   // Deduplicação de 1.5s caso o evento chegue tanto pela ponte quanto pelo #hud-log
   const now = Date.now();
+  const dedupKey = capturedPokemon?.id != null ? String(capturedPokemon.id) : normalizeText(speciesName);
   if (
     state.lastTargetCaptureTs &&
     now - state.lastTargetCaptureTs < 1500 &&
-    normalizeText(state.lastTargetCaptureName) === normalizeText(speciesName)
+    state.lastTargetCaptureName === dedupKey
   ) {
     return false;
   }
   state.lastTargetCaptureTs = now;
-  state.lastTargetCaptureName = speciesName;
+  state.lastTargetCaptureName = dedupKey;
+
+  const rated = capturedPokemon ? ratePokemonStats(capturedPokemon) : null;
+  const rankTag = rated && rated.rank !== '?' ? `Rank ${rated.rank}${rated.ivPct != null ? ` · IV ${rated.ivPct}%` : ''}` : '';
+
+  if (minRank !== 'any') {
+    if (!rated || !meetsMinRank(rated.rank, minRank)) {
+      const gotTxt = rankTag || 'Rank desconhecido';
+      ctx.pushEvent('info', `🎯 ${speciesName} capturado (${gotTxt}) — abaixo de ≥ ${minRank}, continuando...`);
+      ctx.setNote(`${speciesName} (${gotTxt}) < ${minRank} — seguindo caça!`);
+      return false;
+    }
+  }
 
   config.capture.targetCapturedCount = (Number(config.capture.targetCapturedCount) || 0) + 1;
   const goal = Math.max(1, Number(config.capture.targetGoalCount) || 1);
   ctx.saveConfig();
 
-  ctx.pushEvent('ok', `🎯 Alvo capturado: ${speciesName} (${config.capture.targetCapturedCount}/${goal})!`);
+  const detailSuffix = rankTag ? ` [${rankTag}]` : '';
+  ctx.pushEvent('ok', `🎯 Alvo capturado: ${speciesName}${detailSuffix} (${config.capture.targetCapturedCount}/${goal})!`);
 
   if (config.capture.targetCapturedCount < goal) {
-    ctx.setNote(`Alvo ${speciesName}: ${config.capture.targetCapturedCount}/${goal} capturado(s)`);
+    ctx.setNote(`Alvo ${speciesName}${detailSuffix}: ${config.capture.targetCapturedCount}/${goal}`);
     dom.playTone(988, 0.14);
     return false;
   }

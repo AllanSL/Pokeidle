@@ -176,10 +176,17 @@ export function createHudController(ctx) {
                   <input type="number" id="inp-target-goal" min="1" max="999" />
                 </div>
                 <div class="field">
-                  <label>Progresso atual</label>
-                  <button class="btn sm" id="btn-reset-target" style="margin-top:2px">Zerar Contador</button>
+                  <label>Rank mínimo p/ contar</label>
+                  <select id="sel-target-min-rank">
+                    <option value="any">Qualquer Rank</option>
+                    <option value="B">Rank B ou maior</option>
+                    <option value="A">Rank A ou maior</option>
+                    <option value="S">Rank S ou maior</option>
+                    <option value="S+">Apenas Rank S+</option>
+                  </select>
                 </div>
               </div>
+              <button class="btn sm" id="btn-reset-target">Zerar Contador da Meta</button>
               <div class="tog" id="tog-target-only">
                 <span>Jogar bola APENAS no alvo (economizar)</span>
                 <span class="state"></span>
@@ -476,6 +483,11 @@ export function createHudController(ctx) {
       ctx.saveConfig();
       render();
     });
+    q('#sel-target-min-rank').addEventListener('change', (e) => {
+      config.capture.targetMinRank = e.target.value || 'any';
+      ctx.saveConfig();
+      render();
+    });
     q('#btn-reset-target').addEventListener('click', () => {
       config.capture.targetCapturedCount = 0;
       ctx.saveConfig();
@@ -609,7 +621,10 @@ export function createHudController(ctx) {
 
     if (config.capture.targetModeEnabled && config.capture.targetSpecies.trim()) {
       refs.sumTargetRow.style.display = 'flex';
-      refs.sumTarget.textContent = `${config.capture.targetSpecies.trim()} (${config.capture.targetCapturedCount}/${config.capture.targetGoalCount})`;
+      const rankSuffix = config.capture.targetMinRank && config.capture.targetMinRank !== 'any'
+        ? ` ≥${config.capture.targetMinRank}`
+        : '';
+      refs.sumTarget.textContent = `${config.capture.targetSpecies.trim()}${rankSuffix} (${config.capture.targetCapturedCount}/${config.capture.targetGoalCount})`;
     } else {
       refs.sumTargetRow.style.display = 'none';
     }
@@ -757,6 +772,7 @@ export function createHudController(ctx) {
     setToggleVisual('#tog-target-mode', config.capture.targetModeEnabled);
     setVal('#inp-target-species', config.capture.targetSpecies);
     setVal('#inp-target-goal', config.capture.targetGoalCount);
+    setVal('#sel-target-min-rank', config.capture.targetMinRank || 'any');
     q('#lbl-target-prog').textContent = `${config.capture.targetCapturedCount} / ${config.capture.targetGoalCount}`;
     setToggleVisual('#tog-target-only', config.capture.targetOnlyCatch);
     setVal('#sel-target-complete', config.capture.targetOnComplete);

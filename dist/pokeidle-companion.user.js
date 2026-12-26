@@ -497,11 +497,13 @@
           stateChanged = true;
           emitToContent('__pih_battle_ev', { kind: 'hunt', slug: ev.slug || '', nome: ev.nome || '' });
         } else if (ev.k === 'capturado' && ev.pokemon) {
+          const cap = compactPoke(ev.pokemon);
           emitToContent('__pih_battle_ev', {
             kind: 'capturado',
-            species: String(ev.pokemon.nome || ''),
-            level: Number(ev.pokemon.level) || 1,
-            shiny: Boolean(ev.pokemon.shiny),
+            species: cap.nome,
+            level: cap.level,
+            shiny: cap.shiny,
+            pokemon: cap,
           });
         }
       }
@@ -799,6 +801,7 @@ const DEFAULT_CONFIG = {
     targetOnlyCatch: true,
     targetGoalCount: 1,
     targetCapturedCount: 0,
+    targetMinRank: 'any', // 'any' | 'B' | 'A' | 'S' | 'S+'
     targetOnComplete: 'stop_capture', // 'stop_capture' | 'pause_all' | 'go_center'
   },
   team: {
@@ -2034,6 +2037,15 @@ function rankHuntsForPokemon(
 
 // --- src/modules/pokemon-rater.js ---
 const MAX_TOTAL_IV = 186; // 6 stats × 31
+const RANK_ORDER = ['D', 'C', 'B', 'A', 'S', 'S+'];
+function meetsMinRank(actualRank, minRank) {
+  if (!minRank || minRank === 'any') return true;
+  const aIdx = RANK_ORDER.indexOf(actualRank);
+  const mIdx = RANK_ORDER.indexOf(minRank);
+  if (mIdx === -1) return true;
+  if (aIdx === -1) return false;
+  return aIdx >= mIdx;
+}
 
 /**
  * Extrai a soma total de IVs (0..186) e os 6 IVs individuais quando disponíveis.
@@ -3026,33 +3038,55 @@ function selectBestBallInDom(ctx, targetBtn) {
     }
   }
 }
-async function handleTargetCaptured(ctx, speciesName) {
+async function handleTargetCaptured(ctx, speciesName, capturedPokemon = null) {
   const { config, state, dom } = ctx;
   if (!config.capture.targetModeEnabled) return false;
   const targets = parseTargetSpeciesList(config.capture.targetSpecies);
   if (targets.length === 0) return false;
   if (!matchesTargetSpecies(speciesName, targets)) return false;
 
+  const minRank = config.capture.targetMinRank || 'any';
+
+  // Se há filtro de Rank mínimo, só avalia eventos vindos com os dados completos do Pokémon (ponte),
+  // evitando que o log simples (#hud-log, sem IVs) dispare parada num Rank fraco.
+  if (minRank !== 'any' && !capturedPokemon) {
+    return false;
+  }
+
   // Deduplicação de 1.5s caso o evento chegue tanto pela ponte quanto pelo #hud-log
   const now = Date.now();
+  const dedupKey = capturedPokemon?.id != null ? String(capturedPokemon.id) : normalizeText(speciesName);
   if (
     state.lastTargetCaptureTs &&
     now - state.lastTargetCaptureTs < 1500 &&
-    normalizeText(state.lastTargetCaptureName) === normalizeText(speciesName)
+    state.lastTargetCaptureName === dedupKey
   ) {
     return false;
   }
   state.lastTargetCaptureTs = now;
-  state.lastTargetCaptureName = speciesName;
+  state.lastTargetCaptureName = dedupKey;
+
+  const rated = capturedPokemon ? ratePokemonStats(capturedPokemon) : null;
+  const rankTag = rated && rated.rank !== '?' ? `Rank ${rated.rank}${rated.ivPct != null ? ` · IV ${rated.ivPct}%` : ''}` : '';
+
+  if (minRank !== 'any') {
+    if (!rated || !meetsMinRank(rated.rank, minRank)) {
+      const gotTxt = rankTag || 'Rank desconhecido';
+      ctx.pushEvent('info', `🎯 ${speciesName} capturado (${gotTxt}) — abaixo de ≥ ${minRank}, continuando...`);
+      ctx.setNote(`${speciesName} (${gotTxt}) < ${minRank} — seguindo caça!`);
+      return false;
+    }
+  }
 
   config.capture.targetCapturedCount = (Number(config.capture.targetCapturedCount) || 0) + 1;
   const goal = Math.max(1, Number(config.capture.targetGoalCount) || 1);
   ctx.saveConfig();
 
-  ctx.pushEvent('ok', `🎯 Alvo capturado: ${speciesName} (${config.capture.targetCapturedCount}/${goal})!`);
+  const detailSuffix = rankTag ? ` [${rankTag}]` : '';
+  ctx.pushEvent('ok', `🎯 Alvo capturado: ${speciesName}${detailSuffix} (${config.capture.targetCapturedCount}/${goal})!`);
 
   if (config.capture.targetCapturedCount < goal) {
-    ctx.setNote(`Alvo ${speciesName}: ${config.capture.targetCapturedCount}/${goal} capturado(s)`);
+    ctx.setNote(`Alvo ${speciesName}${detailSuffix}: ${config.capture.targetCapturedCount}/${goal}`);
     dom.playTone(988, 0.14);
     return false;
   }
@@ -4534,10 +4568,17 @@ function createHudController(ctx) {
                   <input type="number" id="inp-target-goal" min="1" max="999" />
                 </div>
                 <div class="field">
-                  <label>Progresso atual</label>
-                  <button class="btn sm" id="btn-reset-target" style="margin-top:2px">Zerar Contador</button>
+                  <label>Rank mínimo p/ contar</label>
+                  <select id="sel-target-min-rank">
+                    <option value="any">Qualquer Rank</option>
+                    <option value="B">Rank B ou maior</option>
+                    <option value="A">Rank A ou maior</option>
+                    <option value="S">Rank S ou maior</option>
+                    <option value="S+">Apenas Rank S+</option>
+                  </select>
                 </div>
               </div>
+              <button class="btn sm" id="btn-reset-target">Zerar Contador da Meta</button>
               <div class="tog" id="tog-target-only">
                 <span>Jogar bola APENAS no alvo (economizar)</span>
                 <span class="state"></span>
@@ -4834,6 +4875,11 @@ function createHudController(ctx) {
       ctx.saveConfig();
       render();
     });
+    q('#sel-target-min-rank').addEventListener('change', (e) => {
+      config.capture.targetMinRank = e.target.value || 'any';
+      ctx.saveConfig();
+      render();
+    });
     q('#btn-reset-target').addEventListener('click', () => {
       config.capture.targetCapturedCount = 0;
       ctx.saveConfig();
@@ -4967,7 +5013,10 @@ function createHudController(ctx) {
 
     if (config.capture.targetModeEnabled && config.capture.targetSpecies.trim()) {
       refs.sumTargetRow.style.display = 'flex';
-      refs.sumTarget.textContent = `${config.capture.targetSpecies.trim()} (${config.capture.targetCapturedCount}/${config.capture.targetGoalCount})`;
+      const rankSuffix = config.capture.targetMinRank && config.capture.targetMinRank !== 'any'
+        ? ` ≥${config.capture.targetMinRank}`
+        : '';
+      refs.sumTarget.textContent = `${config.capture.targetSpecies.trim()}${rankSuffix} (${config.capture.targetCapturedCount}/${config.capture.targetGoalCount})`;
     } else {
       refs.sumTargetRow.style.display = 'none';
     }
@@ -5115,6 +5164,7 @@ function createHudController(ctx) {
     setToggleVisual('#tog-target-mode', config.capture.targetModeEnabled);
     setVal('#inp-target-species', config.capture.targetSpecies);
     setVal('#inp-target-goal', config.capture.targetGoalCount);
+    setVal('#sel-target-min-rank', config.capture.targetMinRank || 'any');
     q('#lbl-target-prog').textContent = `${config.capture.targetCapturedCount} / ${config.capture.targetGoalCount}`;
     setToggleVisual('#tog-target-only', config.capture.targetOnlyCatch);
     setVal('#sel-target-complete', config.capture.targetOnComplete);
@@ -5545,7 +5595,7 @@ function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.documen
       if (data.shiny) {
         ctx.pushEvent('shiny', `✨ SHINY CAPTURADO: ${data.species} (Nv ${data.level})!`);
       }
-      void handleTargetCaptured(ctx, data.species);
+      void handleTargetCaptured(ctx, data.species, data.pokemon || null);
     }
   };
 
