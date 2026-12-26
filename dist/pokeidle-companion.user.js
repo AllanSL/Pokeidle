@@ -1,0 +1,5692 @@
+// ==UserScript==
+// @name         PokeIdle Companion — Grind & QoL
+// @namespace    https://pokeidle.io/
+// @version      1.1.0
+// @description  Cura automática no Centro Pokémon, retorno à hunt, otimizador de XP, captura por alvo e treino de equipe para pokeidle.io
+// @match        https://pokeidle.io/app*
+// @match        https://www.pokeidle.io/app*
+// @run-at       document-start
+// @grant        none
+// ==/UserScript==
+
+/**
+ * Ponte leve no contexto MAIN da página (sem gravação de logs, sem requisições externas).
+ * Gerencia detecção de `noCentro`, trava de combate (`centroLivreEm`), fila inteligente de ida ao Centro
+ * ("aguardar sair de combate -> centro.ir -> centro.curar -> hunt.select") e comandos da Enfermeira.
+ */
+(() => {
+  'use strict';
+  if (window.top !== window || window.__pihPageBridgeActive) return;
+  window.__pihPageBridgeActive = true;
+  if (document.documentElement) {
+    document.documentElement.dataset.pihBridge = '1';
+  }
+
+  let activeWs = null;
+  let huntsCatalog = [];
+  let serverOffsetMs = 0;
+  let combatFreeAtLocalMs = 0;
+  let officialRaterFn = null;
+  let officialRaterLoading = false;
+
+  const ensureOfficialRater = () => {
+    if (officialRaterFn || officialRaterLoading) return;
+    officialRaterLoading = true;
+    (async () => {
+      try {
+        const toUrl = (p) => new URL(p, location.origin).href;
+        const [notaMod, linMod] = await Promise.all([
+          import(toUrl('/shared/nota-pokemon.mjs')),
+          import(toUrl('/shared/linhagem-nota.mjs')),
+        ]);
+        const readJson = (u) => fetch(u).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+        const parts = await Promise.all(
+          ['/assets/creatures.json', '/assets/creatures-novos.json'].map(readJson)
+        );
+        const list = parts.flatMap((p) => p?.creatures ?? []);
+        if (!list.length) return;
+        const byId = new Map(list.map((c) => [Number(c.pokeId), c]));
+        const byName = new Map(list.map((c) => [String(c.name || '').toLowerCase(), c]));
+        if (typeof linMod?.anotarLinhagemDaNota === 'function') {
+          linMod.anotarLinhagemDaNota(list, (id) => byId.get(Number(id)));
+        }
+        if (typeof notaMod?.notaDePokemon === 'function') {
+          officialRaterFn = (pk) => {
+            if (typeof pk.nota === 'number' && Number.isFinite(pk.nota)) return pk.nota;
+            const esp = byId.get(Number(pk.speciesId)) || byName.get(String(pk.nome || '').toLowerCase());
+            if (!esp) return null;
+            try {
+              const n = notaMod.notaDePokemon(pk, esp);
+              return Number.isFinite(n) ? Math.round(n * 1000) / 1000 : null;
+            } catch {
+              return null;
+            }
+          };
+          emitState(false);
+        }
+      } catch {
+        // Fallback automático para cálculo por IV/Qualidade/Potência no pokemon-rater.js
+      }
+    })();
+  };
+
+  const compactPoke = (p) => {
+    const nota =
+      typeof p.nota === 'number' && Number.isFinite(p.nota)
+        ? p.nota
+        : officialRaterFn
+        ? officialRaterFn(p)
+        : null;
+    return {
+      id: p.id,
+      speciesId: p.speciesId ?? null,
+      nome: p.nome || '',
+      level: Number(p.level) || 1,
+      slot: p.slot ?? null,
+      shiny: Boolean(p.shiny),
+      hp: p.hp != null ? Number(p.hp) : null,
+      maxHp: p.maxHp != null ? Number(p.maxHp) : null,
+      potencia: p.potencia != null ? Number(p.potencia) : null,
+      iv: p.iv != null ? Number(p.iv) : null,
+      ivs: p.ivs && typeof p.ivs === 'object' ? p.ivs : null,
+      qualidade: p.qualidade ?? p.quality ?? null,
+      nota,
+    };
+  };
+
+  const buildTeamAndBoxBest = () => {
+    const all = [...gameState.pokemons.values()];
+    const teamRaw = all
+      .filter((p) => p && p.slot != null)
+      .sort((a, b) => Number(a.slot) - Number(b.slot));
+    const teamDetails = teamRaw.map(compactPoke);
+
+    const teamSpeciesIds = new Set(teamDetails.map((p) => p.speciesId).filter((id) => id != null));
+    const boxBestBySpecies = {};
+
+    if (teamSpeciesIds.size > 0) {
+      for (const p of all) {
+        if (!p || p.slot != null || !teamSpeciesIds.has(p.speciesId)) continue;
+        const c = compactPoke(p);
+        const key = String(p.speciesId);
+        const cur = boxBestBySpecies[key];
+        const metric = (x) => (x.nota != null ? x.nota * 100 : Number(x.iv || 0));
+        if (!cur || metric(c) > metric(cur)) {
+          boxBestBySpecies[key] = c;
+        }
+      }
+    }
+
+    return { teamDetails, boxBestBySpecies };
+  };
+
+  // Fila ativa: { mode: 'heal_and_return' | 'go_center_only', stage: 'waiting_combat' | 'going_center' | 'healing' | 'returning', returnSlug, startedAt, lastSendAt, healedAt }
+  let queue = null;
+  let queueTimer = null;
+
+  const gameState = {
+    hasState: false,
+    level: null,
+    huntSlug: null,
+    lastActiveHuntSlug: null,
+    noCentro: false,
+    inSpecial: false,
+    centroLivreEm: 0,
+    activeId: null,
+    huntsLiberadas: [],
+    pokemons: new Map(),
+  };
+
+  const isGameWsUrl = (rawUrl) => {
+    try {
+      if (!rawUrl) return false;
+      const u = new URL(String(rawUrl), location.href);
+      return u.host === location.host || /pokeidle\.io$/i.test(u.hostname);
+    } catch {
+      return false;
+    }
+  };
+
+  const computeTeamHpSummary = () => {
+    const all = [...gameState.pokemons.values()];
+    const slotted = all.filter((p) => p && p.slot != null);
+    const active = gameState.activeId != null ? gameState.pokemons.get(gameState.activeId) : null;
+    const team = slotted.length > 0 ? slotted : active ? [active] : [];
+    if (team.length === 0) return { teamCount: 0, allDead: false, needsHeal: false };
+    const allDead = team.every((p) => p.hp != null && Number(p.hp) <= 0);
+    const needsHeal = team.some((p) => p.hp != null && Number(p.hp) < Number(p.maxHp ?? 1));
+    return { teamCount: team.length, allDead, needsHeal };
+  };
+
+  const emitToContent = (eventName, payload) => {
+    try {
+      document.dispatchEvent(new CustomEvent(eventName, { detail: JSON.stringify(payload) }));
+    } catch {
+      // ignore serialization issues
+    }
+  };
+
+  const getQueueSnapshot = () => {
+    if (!queue) return null;
+    const now = Date.now();
+    return {
+      active: true,
+      mode: queue.mode,
+      stage: queue.stage,
+      returnSlug: queue.returnSlug || null,
+      combatLeftMs: Math.max(0, Math.round(combatFreeAtLocalMs - now)),
+    };
+  };
+
+  const emitState = (includeHunts = false) => {
+    const hpInfo = computeTeamHpSummary();
+    const { teamDetails, boxBestBySpecies } = buildTeamAndBoxBest();
+    const payload = {
+      socketReady: Boolean(activeWs && activeWs.readyState === 1),
+      hasState: gameState.hasState,
+      level: gameState.level,
+      huntSlug: gameState.huntSlug,
+      lastActiveHuntSlug: gameState.lastActiveHuntSlug,
+      noCentro: Boolean(gameState.noCentro),
+      inSpecial: Boolean(gameState.inSpecial),
+      centroLivreEm: combatFreeAtLocalMs,
+      combatLeftMs: Math.max(0, Math.round(combatFreeAtLocalMs - Date.now())),
+      huntsLiberadas: gameState.huntsLiberadas,
+      teamCount: hpInfo.teamCount,
+      teamAllDead: hpInfo.allDead,
+      teamNeedsHeal: hpInfo.needsHeal,
+      teamDetails,
+      boxBestBySpecies,
+      queue: getQueueSnapshot(),
+    };
+    if (includeHunts && huntsCatalog.length > 0) {
+      payload.hunts = huntsCatalog;
+    }
+    emitToContent('__pih_state', payload);
+  };
+
+  const origSend = WebSocket.prototype.send;
+
+  const sendToGameWs = (frameObj) => {
+    if (!activeWs || activeWs.readyState !== 1) return false;
+    try {
+      origSend.call(activeWs, JSON.stringify(frameObj));
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const stopQueue = (eventPayload = null) => {
+    queue = null;
+    if (queueTimer) {
+      clearInterval(queueTimer);
+      queueTimer = null;
+    }
+    if (eventPayload) emitToContent('__pih_battle_ev', eventPayload);
+    emitState(false);
+  };
+
+  const stepQueue = () => {
+    if (!queue) return;
+    if (!activeWs || activeWs.readyState !== 1) return;
+
+    const now = Date.now();
+    // Segurança: expira se ficar mais de 90s preso em combate ininterrupto (ex: boss longo)
+    if (now - queue.startedAt > 90_000) {
+      stopQueue({ kind: 'queueExpired' });
+      return;
+    }
+
+    // Etapa 1: Ainda fora do Centro Pokémon
+    if (!gameState.noCentro) {
+      // Modo `switch_hunt`: aguarda sair de combate e troca direto para a rota escolhida
+      if (queue.mode === 'switch_hunt') {
+        if (gameState.huntSlug === queue.returnSlug) {
+          stopQueue({ kind: 'huntSwitchDone', slug: queue.returnSlug });
+          return;
+        }
+        if (now < combatFreeAtLocalMs) {
+          if (queue.stage !== 'waiting_combat') queue.stage = 'waiting_combat';
+          if (now - (queue.lastUiEmitAt || 0) >= 400) {
+            queue.lastUiEmitAt = now;
+            emitState(false);
+          }
+          return;
+        }
+        if (now - (queue.lastSendAt || 0) >= 950) {
+          queue.stage = 'returning';
+          queue.lastSendAt = now;
+          sendToGameWs({ t: 'hunt.select', slug: String(queue.returnSlug) });
+          emitState(false);
+        }
+        return;
+      }
+
+      // Se já curou e voltou para a hunt com sucesso!
+      if (queue.healedAt > 0) {
+        const doneSlug = gameState.huntSlug || queue.returnSlug || '';
+        stopQueue({ kind: 'healTripDone', slug: doneSlug });
+        return;
+      }
+
+      if (now < combatFreeAtLocalMs) {
+        if (queue.stage !== 'waiting_combat') {
+          queue.stage = 'waiting_combat';
+        }
+        // Atualiza contagem regressiva na UI a cada ~400ms
+        if (now - (queue.lastUiEmitAt || 0) >= 400) {
+          queue.lastUiEmitAt = now;
+          emitState(false);
+        }
+        return;
+      }
+
+      if (now - (queue.lastSendAt || 0) >= 850) {
+        queue.stage = 'going_center';
+        queue.lastSendAt = now;
+        sendToGameWs({ t: 'centro.ir' });
+        emitState(false);
+      }
+      return;
+    }
+
+    // Etapa 2: Chegou no Centro Pokémon (`gameState.noCentro === true`)!
+    if (queue.healedAt === 0) {
+      queue.stage = 'healing';
+      queue.healedAt = now;
+      queue.lastSendAt = now;
+      sendToGameWs({ t: 'centro.curar' });
+      emitState(false);
+
+      if (queue.mode === 'go_center_only') {
+        stopQueue({ kind: 'goCenterDone' });
+      }
+      return;
+    }
+
+    // Etapa 3: Modo `heal_and_return` ou `switch_hunt` (estando no Centro) -> após curar (~380ms), seleciona a hunt!
+    if (queue.mode === 'heal_and_return' || queue.mode === 'switch_hunt') {
+      if (now - queue.healedAt < 380) return;
+
+      const slug = queue.returnSlug || gameState.lastActiveHuntSlug || gameState.huntSlug;
+      if (!slug) {
+        // Sem slug conhecido na ponte: entrega pro fallback DOM abrir o Mapa já com a equipe curada!
+        stopQueue({ kind: 'healedNeedDomReturn' });
+        return;
+      }
+
+      if (now < combatFreeAtLocalMs) return;
+
+      if (queue.stage !== 'returning' || now - (queue.lastSendAt || 0) >= 1100) {
+        queue.stage = 'returning';
+        queue.lastSendAt = now;
+        // Garante cura caso o primeiro pacote tenha chegado junto com a transição
+        const hpInfo = computeTeamHpSummary();
+        if (hpInfo.needsHeal || hpInfo.allDead) {
+          sendToGameWs({ t: 'centro.curar' });
+        }
+        sendToGameWs({ t: 'hunt.select', slug: String(slug) });
+        emitState(false);
+      }
+    }
+  };
+
+  const startQueue = (mode, returnSlug = null) => {
+    const fallbackSlug = returnSlug || gameState.huntSlug || gameState.lastActiveHuntSlug || null;
+    queue = {
+      mode,
+      stage: gameState.noCentro ? 'healing' : Date.now() < combatFreeAtLocalMs ? 'waiting_combat' : mode === 'switch_hunt' ? 'returning' : 'going_center',
+      returnSlug: mode === 'heal_and_return' || mode === 'switch_hunt' ? fallbackSlug : null,
+      startedAt: Date.now(),
+      lastSendAt: 0,
+      lastUiEmitAt: 0,
+      healedAt: 0,
+    };
+    if (!queueTimer) {
+      queueTimer = setInterval(stepQueue, 100);
+    }
+    emitState(false);
+    stepQueue();
+  };
+
+  const mergeEstado = (patch, full = false) => {
+    if (!patch || typeof patch !== 'object') return;
+    gameState.hasState = true;
+
+    if (full || patch.cheio) {
+      gameState.pokemons = new Map();
+    }
+
+    if (patch.servidorAgora != null) {
+      const srv = Number(patch.servidorAgora);
+      if (Number.isFinite(srv) && srv > 0) {
+        serverOffsetMs = srv - Date.now();
+      }
+    }
+
+    if (patch.level != null) gameState.level = Number(patch.level) || gameState.level;
+    if ('noCentro' in patch) {
+      gameState.noCentro = Boolean(patch.noCentro);
+    }
+    if ('torre' in patch || 'boss' in patch || 'casa' in patch || 'safari' in patch) {
+      gameState.inSpecial = Boolean(
+        patch.torre || patch.boss?.arena || patch.casa?.dentro || patch.safari?.dentro
+      );
+    }
+    if ('huntSlug' in patch) {
+      gameState.huntSlug = patch.huntSlug || null;
+      if (gameState.huntSlug && !gameState.noCentro) {
+        gameState.lastActiveHuntSlug = gameState.huntSlug;
+      } else if (gameState.huntSlug && !gameState.lastActiveHuntSlug) {
+        gameState.lastActiveHuntSlug = gameState.huntSlug;
+      }
+    }
+    if ('centroLivreEm' in patch) {
+      const raw = Number(patch.centroLivreEm) || 0;
+      gameState.centroLivreEm = raw;
+      combatFreeAtLocalMs = raw > 0 ? raw - serverOffsetMs : 0;
+    }
+    if (patch.activeId !== undefined) {
+      gameState.activeId = patch.activeId;
+    }
+    if (Array.isArray(patch.huntsLiberadas)) {
+      gameState.huntsLiberadas = patch.huntsLiberadas.map(String);
+    }
+
+    if (Array.isArray(patch.pokemons)) {
+      gameState.pokemons = new Map();
+      for (const p of patch.pokemons) {
+        if (p && p.id != null) gameState.pokemons.set(p.id, { ...p });
+      }
+    }
+    if (Array.isArray(patch.pkMud)) {
+      for (const delta of patch.pkMud) {
+        if (!delta || delta.id == null) continue;
+        const prev = gameState.pokemons.get(delta.id) || {};
+        gameState.pokemons.set(delta.id, { ...prev, ...delta });
+      }
+    }
+    if (Array.isArray(patch.pkFora)) {
+      for (const id of patch.pkFora) {
+        gameState.pokemons.delete(id);
+      }
+    }
+  };
+
+  const TYPE_RE = /"t"\s*:\s*"(welcome|estado|batalha|erro)"/;
+
+  const handleMessage = (raw) => {
+    if (typeof raw !== 'string' || raw.charCodeAt(0) !== 123) return;
+    const head = raw.length > 220 ? raw.slice(0, 220) : raw;
+    if (!TYPE_RE.test(head) && !TYPE_RE.test(raw)) return;
+
+    let msg;
+    try {
+      msg = JSON.parse(raw);
+    } catch {
+      return;
+    }
+
+    if (msg.t === 'welcome') {
+      if (Array.isArray(msg.hunts)) {
+        huntsCatalog = msg.hunts
+          .filter((h) => h && h.slug)
+          .map((h) => ({
+            slug: String(h.slug),
+            nome: String(h.nome || h.slug),
+            area: String(h.area || 'kanto'),
+            regiao: String(h.regiao || h.area || 'Kanto'),
+            nivel: Number(h.nivel) || 1,
+            requer: Boolean(h.requer),
+            especies: Array.isArray(h.especies)
+              ? h.especies.map((e) => ({ pokeId: e?.pokeId, nome: e?.nome || '', pontos: Number(e?.pontos) || 1 }))
+              : [],
+          }));
+      }
+      mergeEstado(msg.estado || {}, true);
+      ensureOfficialRater();
+      emitState(true);
+      if (queue) stepQueue();
+      return;
+    }
+
+    if (msg.t === 'estado') {
+      mergeEstado(msg.estado || {}, false);
+      emitState(false);
+      if (queue) stepQueue();
+      return;
+    }
+
+    if (msg.t === 'erro') {
+      // Caso o servidor informe "em combate — espere 2.6s sem tomar nem dar dano", sincroniza o tempo exato e mantém na fila!
+      const errTxt = String(msg.msg || msg.erro || '');
+      const waitMatch = errTxt.match(/espere\s+([\d.,]+)\s*s/i);
+      if (waitMatch) {
+        const sec = parseFloat(waitMatch[1].replace(',', '.'));
+        if (Number.isFinite(sec) && sec > 0) {
+          combatFreeAtLocalMs = Math.max(combatFreeAtLocalMs, Date.now() + Math.ceil(sec * 1000) + 160);
+          emitState(false);
+        }
+      }
+      return;
+    }
+
+    if (msg.t === 'batalha' && Array.isArray(msg.ev)) {
+      let stateChanged = false;
+      for (const ev of msg.ev) {
+        if (!ev || !ev.k) continue;
+        if (ev.k === 'ataque' && !gameState.noCentro) {
+          // Cada golpe dado ou recebido em combate renova a trava de ~3s do servidor!
+          combatFreeAtLocalMs = Math.max(combatFreeAtLocalMs, Date.now() + 3050);
+        } else if (ev.k === 'centro') {
+          gameState.hasState = true;
+          gameState.noCentro = true;
+          combatFreeAtLocalMs = 0;
+          stateChanged = true;
+          emitToContent('__pih_battle_ev', { kind: 'centro', motivo: ev.motivo || '' });
+        } else if (ev.k === 'autoHuntSemItens') {
+          emitToContent('__pih_battle_ev', { kind: 'semItens' });
+        } else if (ev.k === 'hunt') {
+          gameState.hasState = true;
+          gameState.noCentro = false;
+          if (ev.slug) {
+            gameState.huntSlug = String(ev.slug);
+            gameState.lastActiveHuntSlug = String(ev.slug);
+          }
+          stateChanged = true;
+          emitToContent('__pih_battle_ev', { kind: 'hunt', slug: ev.slug || '', nome: ev.nome || '' });
+        } else if (ev.k === 'capturado' && ev.pokemon) {
+          emitToContent('__pih_battle_ev', {
+            kind: 'capturado',
+            species: String(ev.pokemon.nome || ''),
+            level: Number(ev.pokemon.level) || 1,
+            shiny: Boolean(ev.pokemon.shiny),
+          });
+        }
+      }
+      if (stateChanged) emitState(false);
+      if (queue) stepQueue();
+    }
+  };
+
+  const bindSocket = (ws, urlHint) => {
+    try {
+      if (!ws || ws.__pihBound) return;
+      if (!isGameWsUrl(urlHint || ws.url)) return;
+      ws.__pihBound = true;
+      activeWs = ws;
+
+      ws.addEventListener('message', (ev) => {
+        if (ws === activeWs) handleMessage(ev.data);
+      });
+      ws.addEventListener('open', () => {
+        if (ws === activeWs) emitState(true);
+      });
+      ws.addEventListener('close', () => {
+        if (ws === activeWs) emitState(false);
+      });
+
+      emitState(true);
+    } catch {
+      // ignore binding edge cases
+    }
+  };
+
+  const NativeWS = window.WebSocket;
+  if (typeof NativeWS === 'function') {
+    window.WebSocket = new Proxy(NativeWS, {
+      construct(target, args, newTarget) {
+        const ws = Reflect.construct(target, args, newTarget);
+        bindSocket(ws, args[0]);
+        return ws;
+      },
+    });
+
+    NativeWS.prototype.send = function (data) {
+      bindSocket(this, this?.url);
+      return origSend.apply(this, arguments);
+    };
+  }
+
+  document.addEventListener('__pih_cmd', (ev) => {
+    let req;
+    try {
+      req = typeof ev.detail === 'string' ? JSON.parse(ev.detail) : ev.detail;
+    } catch {
+      return;
+    }
+    if (!req || !req.cmd) return;
+
+    if (req.cmd === 'ping') {
+      emitState(true);
+    } else if (req.cmd === 'healTrip.start') {
+      startQueue('heal_and_return', req.slug || null);
+    } else if (req.cmd === 'huntSwitch.queue' && req.slug) {
+      startQueue('switch_hunt', String(req.slug));
+    } else if (req.cmd === 'goCenter.queue') {
+      startQueue('go_center_only', null);
+    } else if (req.cmd === 'queue.cancel') {
+      stopQueue({ kind: 'queueCancelled' });
+    } else if (req.cmd === 'centro.curar') {
+      const ok = sendToGameWs({ t: 'centro.curar' });
+      emitToContent('__pih_cmd_ack', { cmd: 'centro.curar', ok });
+    } else if (req.cmd === 'centro.ir') {
+      const ok = sendToGameWs({ t: 'centro.ir' });
+      emitToContent('__pih_cmd_ack', { cmd: 'centro.ir', ok });
+    } else if (req.cmd === 'hunt.select' && req.slug) {
+      const ok = sendToGameWs({ t: 'hunt.select', slug: String(req.slug) });
+      emitToContent('__pih_cmd_ack', { cmd: 'hunt.select', slug: String(req.slug), ok });
+    }
+  });
+})();
+
+
+window.addEventListener('DOMContentLoaded', () => {
+/**
+ * PokeIdle Companion — Grind & QoL v1.1.0
+ * Gerado automaticamente por src/build.mjs
+ */
+(() => {
+  'use strict';
+
+// --- src/core/constants.js ---
+const VERSION = '1.0.0';
+const HUD_HOST_ID = 'pih-companion-root';
+const ECO_STYLE_ID = 'pih-companion-eco-style';
+const STORAGE_KEYS = {
+  CONFIG: 'pih_companion_config_v1',
+  LAST_HUNT: 'pih_companion_last_hunt_v1',
+  BENCHMARKS: 'pih_companion_benchmarks_v1',
+  PASS_NEXT: 'pih_companion_pass_next_v1',
+  PREY_DAY: 'pih_companion_prey_day_v1',
+  QUEUE: 'pih_companion_hunt_queue_v1',
+};
+const SEL = {
+  // Cabeçalho do Treinador
+  trLevel: '#tr-level',
+  trGold: '#tr-gold',
+  trDiamonds: '#tr-diamantes',
+  trGems: '#tr-gemas',
+
+  // Pokémon ativo & evolução
+  ativoCard: '#ativo-card',
+  ativoNome: '.ativo-nome',
+  ativoLv: '.pl-lv',
+  ativoSub: '.ativo-sub',
+  ativoTipo: '.ativo-sub .tipo',
+  hpSpan: '.barra.hp span',
+  hpFill: '.barra.hp .fill',
+  btnEvoluir: '#btn-evoluir',
+  confirmarSim: '#confirmar-sim',
+  confirmarNao: '#confirmar-nao',
+  dlgReq: '.dlg-req',
+
+  // Equipe lateral
+  teamList: '#time',
+  teamRow: '.poke-linha',
+  teamRowActive: '#time .poke-linha.ativo',
+  teamRowName: '.pl-nome',
+  teamRowLv: '.pl-lv',
+  teamRowHpFill: '.mini-hp i',
+  teamRowInfo: '.pl-info',
+
+  // Hunt, Sessão, Dia Sazonal & Log
+  hudHunt: '#hud-hunt',
+  seasonalDayBtn: '#cena-dia-tipo',
+  sessionPanel: '#sessao-painel',
+  hudLog: '#hud-log',
+  versionWarning: '#aviso-versao',
+
+  // Caídos & Pokébolas
+  caidosList: '#caidos-lista',
+  caidoBtn: 'button.caido',
+  caidoWho: '.caido-quem',
+  caidosBallsHost: '#caidos-bolas',
+  caidosBallBtn: 'button.caidos-bola',
+  autoBallOpts: '#auto-ball-opts',
+  autoReviveOpts: '#auto-revive-opts',
+  autoPotionOpts: '#auto-potion-opts',
+  autoChip: '.auto-chip',
+  chipQty: '.q',
+
+  // Automação nativa
+  autoReviveChk: '#auto-revive',
+  autoPotionChk: '#auto-potion',
+  autoVoltarHuntChk: '#auto-voltar-hunt',
+
+  // Mapa & Modais
+  modal: '.modal-caixa, .modal',
+  modalClose: '#modal-fechar',
+  mapBar: '.mapa-barra',
+  mapWorld: '.mapa-mundi',
+  mapViewModeBtns: '.mapa-modo button.mapa-modo-bt',
+  mapRegionUnlocked: 'button.mapa-reg-bt:not(.mapa-area-travada)',
+  mapMarkerUnlocked: 'button.marcador:not(.travado)',
+
+  // Extras: Passe Diário & Prey
+  passClaimBtn: 'button.ps-resgatar',
+  passClock: 'b[data-ps-relogio]',
+  preyRoot: '#pry',
+  preyCards: '.pry-cartela:not(.bloqueada)',
+  preySpinBtn: 'button.pry-girar',
+  preyChooseBox: '.pry-quad-pokemon.escolhivel',
+  preyPokeCells: '.pry-c-pk[data-pk]:not(.vazio)',
+};
+const SEASONAL_DAYS = {
+  'dia de ceu limpo': 'NORMAL',
+  'dia escaldante': 'FIRE',
+  'dia chuvoso': 'WATER',
+  'dia florido': 'GRASS',
+  'dia de tempestade': 'ELECTRIC',
+  'dia de nevasca': 'ICE',
+  'dia de treino': 'FIGHTING',
+  'dia toxico': 'POISON',
+  'dia de terremoto': 'GROUND',
+  'dia de ventania': 'FLYING',
+  'dia telepatico': 'PSYCHIC',
+  'dia do enxame': 'BUG',
+  'dia de avalanche': 'ROCK',
+  'dia assombrado': 'GHOST',
+  'dia do dragao': 'DRAGON',
+  'noite eterna': 'DARK',
+  'dia da forja': 'STEEL',
+  'dia encantado': 'FAIRY',
+};
+const TYPE_ALIASES = {
+  normal: 'NORMAL',
+  fire: 'FIRE', fogo: 'FIRE',
+  water: 'WATER', agua: 'WATER',
+  electric: 'ELECTRIC', eletrico: 'ELECTRIC',
+  grass: 'GRASS', planta: 'GRASS', grama: 'GRASS',
+  ice: 'ICE', gelo: 'ICE',
+  fighting: 'FIGHTING', lutador: 'FIGHTING', luta: 'FIGHTING',
+  poison: 'POISON', venenoso: 'POISON', veneno: 'POISON',
+  ground: 'GROUND', terra: 'GROUND', terrestre: 'GROUND',
+  flying: 'FLYING', voador: 'FLYING', voo: 'FLYING',
+  psychic: 'PSYCHIC', psiquico: 'PSYCHIC',
+  bug: 'BUG', inseto: 'BUG',
+  rock: 'ROCK', pedra: 'ROCK', rocha: 'ROCK',
+  ghost: 'GHOST', fantasma: 'GHOST',
+  dragon: 'DRAGON', dragao: 'DRAGON',
+  dark: 'DARK', sombrio: 'DARK', noturno: 'DARK',
+  steel: 'STEEL', aco: 'STEEL', metal: 'STEEL',
+  fairy: 'FAIRY', fada: 'FAIRY',
+};
+const TYPE_LABELS_PT = {
+  NORMAL: 'Normal',
+  FIRE: 'Fogo',
+  WATER: 'Água',
+  ELECTRIC: 'Elétrico',
+  GRASS: 'Planta',
+  ICE: 'Gelo',
+  FIGHTING: 'Lutador',
+  POISON: 'Venenoso',
+  GROUND: 'Terrestre',
+  FLYING: 'Voador',
+  PSYCHIC: 'Psíquico',
+  BUG: 'Inseto',
+  ROCK: 'Pedra',
+  GHOST: 'Fantasma',
+  DRAGON: 'Dragão',
+  DARK: 'Sombrio',
+  STEEL: 'Aço',
+  FAIRY: 'Fada',
+};
+const TYPE_CHART = {
+  NORMAL:   { ROCK: 0.5, GHOST: 0, STEEL: 0.5 },
+  FIRE:     { FIRE: 0.5, WATER: 0.5, GRASS: 2, ICE: 2, BUG: 2, ROCK: 0.5, DRAGON: 0.5, STEEL: 2 },
+  WATER:    { FIRE: 2, WATER: 0.5, GRASS: 0.5, GROUND: 2, ROCK: 2, DRAGON: 0.5 },
+  ELECTRIC: { WATER: 2, ELECTRIC: 0.5, GRASS: 0.5, GROUND: 0, FLYING: 2, DRAGON: 0.5 },
+  GRASS:    { FIRE: 0.5, WATER: 2, GRASS: 0.5, POISON: 0.5, GROUND: 2, FLYING: 0.5, BUG: 0.5, ROCK: 2, DRAGON: 0.5, STEEL: 0.5 },
+  ICE:      { FIRE: 0.5, WATER: 0.5, GRASS: 2, ICE: 0.5, GROUND: 2, FLYING: 2, DRAGON: 2, STEEL: 0.5 },
+  FIGHTING: { NORMAL: 2, ICE: 2, POISON: 0.5, FLYING: 0.5, PSYCHIC: 0.5, BUG: 0.5, ROCK: 2, GHOST: 0, DARK: 2, STEEL: 2, FAIRY: 0.5 },
+  POISON:   { GRASS: 2, POISON: 0.5, GROUND: 0.5, ROCK: 0.5, GHOST: 0.5, STEEL: 0, FAIRY: 2 },
+  GROUND:   { FIRE: 2, ELECTRIC: 2, GRASS: 0.5, POISON: 2, FLYING: 0, BUG: 0.5, ROCK: 2, STEEL: 2 },
+  FLYING:   { ELECTRIC: 0.5, GRASS: 2, FIGHTING: 2, BUG: 2, ROCK: 0.5, STEEL: 0.5 },
+  PSYCHIC:  { FIGHTING: 2, POISON: 2, PSYCHIC: 0.5, DARK: 0, STEEL: 0.5 },
+  BUG:      { FIRE: 0.5, GRASS: 2, FIGHTING: 0.5, POISON: 0.5, FLYING: 0.5, PSYCHIC: 2, GHOST: 0.5, DARK: 2, STEEL: 0.5, FAIRY: 0.5 },
+  ROCK:     { FIRE: 2, ICE: 2, FIGHTING: 0.5, GROUND: 0.5, FLYING: 2, BUG: 2, STEEL: 0.5 },
+  GHOST:    { NORMAL: 0, PSYCHIC: 2, GHOST: 2, DARK: 0.5 },
+  DRAGON:   { DRAGON: 2, STEEL: 0.5, FAIRY: 0 },
+  DARK:     { FIGHTING: 0.5, PSYCHIC: 2, GHOST: 2, DARK: 0.5, FAIRY: 0.5 },
+  STEEL:    { FIRE: 0.5, WATER: 0.5, ELECTRIC: 0.5, ICE: 2, ROCK: 2, STEEL: 0.5, FAIRY: 2 },
+  FAIRY:    { FIRE: 0.5, FIGHTING: 2, POISON: 0.5, DRAGON: 2, DARK: 2, STEEL: 0.5 },
+};
+const HUNT_AMP = { 0: 0, 0.25: 0.167, 0.5: 0.333, 1: 1, 2: 2.5, 4: 5.5 };
+const VALID_TYPES = new Set(Object.keys(TYPE_CHART));
+const BALL_MATCHERS = [
+  { idx: 0, key: 'poke', label: 'Poke Ball', token: 'poke ball', img: 'ball-poke' },
+  { idx: 1, key: 'great', label: 'Great Ball', token: 'great ball', img: 'ball-great' },
+  { idx: 2, key: 'super', label: 'Super Ball', token: 'super ball', img: 'ball-super' },
+  { idx: 3, key: 'ultra', label: 'Ultra Ball', token: 'ultra ball', img: 'ball-ultra' },
+  { idx: 4, key: 'beast', label: 'Beast Ball', token: 'beast ball', img: 'ball-beast' },
+];
+const DEFAULT_CONFIG = {
+  paused: false,
+  hud: {
+    tab: 'grind',
+    minimized: false,
+    left: 16,
+    top: 64,
+  },
+  centerRecovery: {
+    enabled: true,
+    idleWaitSec: 5,
+    autoHealClick: true,
+    keepNativeAutoReturn: true,
+    smartFallbackOnWipes: true,
+    maxWipes: 2,
+    wipeWindowMin: 5,
+  },
+  grind: {
+    focusMode: 'xp', // 'xp' | 'equilibrado' | 'seguro'
+    preferTypeAdvantage: true,
+    maxLevelAbovePoke: 2,
+    autoAdvanceOnLevel: false,
+    levelStep: 5,
+    benchmarkSec: 22,
+  },
+  capture: {
+    autoCatchEnabled: true,
+    prioritizeExpiring: true,
+    ballPref: 'auto', // 'auto' | 'poke' | 'great' | 'super' | 'ultra'
+    shinyGuard: true,
+    shinySound: true,
+    shinyBall: 'best',
+    targetModeEnabled: false,
+    targetSpecies: '',
+    targetOnlyCatch: true,
+    targetGoalCount: 1,
+    targetCapturedCount: 0,
+    targetOnComplete: 'stop_capture', // 'stop_capture' | 'pause_all' | 'go_center'
+  },
+  team: {
+    rotationMode: 'off', // 'off' | 'equilibrar' | 'sazonal' | 'meta_nivel'
+    targetLevelCap: 25,
+    rescueHpPct: 45,
+    minTrainHpPct: 75,
+    autoEvolve: false,
+  },
+  extras: {
+    autoDailyPass: true,
+    autoFreePrey: true,
+    topCatchHop: false,
+    ecoMode: false,
+    showInlineBadges: true,
+    manualQueueText: '',
+  },
+};
+
+// --- src/core/utils.js ---
+const normalizeText = (str) =>
+  String(str ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+const cleanSpeciesKey = (str) =>
+  normalizeText(str)
+    .replace(/\b(shiny|selvagem|wild)\b/g, '')
+    .replace(/[^a-z0-9♀♂-]/g, '')
+    .trim();
+const parseNumber = (text) => {
+  const digits = String(text ?? '').replace(/\D/g, '');
+  if (!digits) return null;
+  const n = parseInt(digits, 10);
+  return Number.isNaN(n) ? null : n;
+};
+const parseSignedNumber = (text) => {
+  const raw = String(text ?? '').trim();
+  const neg = raw.startsWith('-') || raw.startsWith('−');
+  const n = parseNumber(raw);
+  if (n === null) return null;
+  return neg ? -n : n;
+};
+const parseLevel = (text) => {
+  const raw = String(text ?? '');
+  const m = raw.match(/(?:\bnv|\blvl?|\bn[ií]vel|\blevel)\.?\s*(\d+)/i) || raw.match(/\b(\d+)\b/);
+  if (!m) return null;
+  const n = parseInt(m[1] ?? m[0], 10);
+  return Number.isNaN(n) ? null : n;
+};
+const canonicalizeType = (raw) => {
+  const clean = normalizeText(raw);
+  if (TYPE_ALIASES[clean]) return TYPE_ALIASES[clean];
+  const up = clean.toUpperCase();
+  return VALID_TYPES.has(up) ? up : null;
+};
+const getTypeMultiplier = (attackerTypes, defenderTypes) => {
+  if (!Array.isArray(attackerTypes) || !Array.isArray(defenderTypes) || !attackerTypes.length || !defenderTypes.length) {
+    return 1;
+  }
+  let best = 0;
+  for (const atk of attackerTypes) {
+    const atkKey = canonicalizeType(atk);
+    if (!atkKey) continue;
+    const chart = TYPE_CHART[atkKey] || {};
+    let raw = 1;
+    for (const def of defenderTypes) {
+      const defKey = canonicalizeType(def);
+      if (!defKey) continue;
+      const f = chart[defKey];
+      raw *= f !== undefined ? f : 1;
+    }
+    const amp = HUNT_AMP[raw] !== undefined ? HUNT_AMP[raw] : raw;
+    if (amp > best) best = amp;
+  }
+  return best || 1;
+};
+const xpBaseByLevel = (level) => {
+  const lv = Math.max(1, Number(level) || 1);
+  const anchor = 150;
+  const xpAnchor = 0.6 * anchor * anchor;
+  return lv <= anchor
+    ? Math.floor((6 * lv * lv) / 10) + 8
+    : Math.round(xpAnchor * Math.pow(lv / anchor, 1.25));
+};
+
+/**
+ * Extrai o nome limpo da espécie de um botão de caído ("✨ Pikachu Nv 9 4s" -> "Pikachu").
+ */
+const extractSpeciesFromCaidoText = (rawText) => {
+  const txt = String(rawText ?? '')
+    .replace(/✨|★|⭐/g, ' ')
+    .replace(/\bshiny\b/gi, ' ')
+    .replace(/(?:\bnv|\blvl?|\bn[ií]vel|\blevel)\.?\s*\d+.*/i, ' ')
+    .replace(/\b\d+\s*s\b/gi, ' ')
+    .replace(/[·|()[\]]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return txt;
+};
+
+/**
+ * Converte string de alvos ("Abra, Pikachu; Eevee") em lista normalizada.
+ */
+const parseTargetSpeciesList = (rawInput) =>
+  String(rawInput ?? '')
+    .split(/[,;\n|]+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 2);
+
+/**
+ * Verifica se o nome de uma espécie bate com algum alvo configurado pelo usuário.
+ */
+const matchesTargetSpecies = (speciesName, targetInput) => {
+  const candidate = cleanSpeciesKey(speciesName);
+  if (!candidate) return false;
+  const list = Array.isArray(targetInput) ? targetInput : parseTargetSpeciesList(targetInput);
+  if (list.length === 0) return false;
+  return list.some((item) => {
+    const target = cleanSpeciesKey(item);
+    return Boolean(target) && candidate === target;
+  });
+};
+
+/**
+ * Interpreta uma linha do log de combate (#hud-log) para abates e capturas com nome da espécie.
+ * Exemplos reais do jogo:
+ * - "Rattata derrotado! +1.250 xp pokémon +300 ouro"
+ * - "Pidgey foi Capturado" / "✨ Abra foi capturado!" / "Capturado: Chimchar (Nv 20)"
+ */
+const parseCombatLogEntry = (rawText) => {
+  if (typeof rawText !== 'string' || !rawText.trim()) return null;
+  const text = rawText.replace(/\s+/g, ' ').trim();
+  const norm = normalizeText(text);
+
+  if (norm.includes('derrotado')) {
+    const whoMatch = text.match(/^(.+?)\s+derrotad[oa]/i);
+    const xpMatch = text.match(/\+([\d.]+)\s*xp(?:\s*pok[eé]mon)?/i);
+    const goldMatch = text.match(/\+([\d.]+)\s*(?:ouro|gold)/i);
+    return {
+      kind: 'kill',
+      species: whoMatch ? extractSpeciesFromCaidoText(whoMatch[1]) : null,
+      xp: xpMatch ? parseNumber(xpMatch[1]) ?? 0 : 0,
+      gold: goldMatch ? parseNumber(goldMatch[1]) ?? 0 : 0,
+    };
+  }
+
+  if (norm.includes('capturado') || norm.includes('caught')) {
+    let species = null;
+    const prefixMatch = text.match(/^(?:capturado|caught)(?:\s+shiny)?\s*:\s*([^(·\n]+)/i);
+    const suffixMatch = text.match(/^(.+?)\s+(?:foi\s+)?(?:capturado|caught)\b/i);
+    if (prefixMatch) {
+      species = extractSpeciesFromCaidoText(prefixMatch[1]);
+    } else if (suffixMatch) {
+      species = extractSpeciesFromCaidoText(suffixMatch[1]);
+    }
+    return {
+      kind: 'capture',
+      species: species || null,
+      isShiny: norm.includes('shiny') || text.includes('✨'),
+    };
+  }
+
+  return null;
+};
+const parseManualQueue = (rawText) => {
+  const seen = new Set();
+  const out = [];
+  String(rawText || '')
+    .split(/[\n>|;]+/)
+    .flatMap((chunk) => chunk.split(/,(?!\d)/))
+    .forEach((piece) => {
+      const cleaned = piece
+        .replace(/[✓✗✔✘⚠☠]/g, '')
+        .replace(/^[\s\d.)\-•*]+/, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (cleaned.length < 2) return;
+      const m = cleaned.match(/^(.*?)\s+(?:n[ií]vel|nv\.?|lv\.?)\s*(\d+)\b/i);
+      const name = (m ? m[1] : cleaned).trim();
+      const level = m ? parseInt(m[2], 10) : null;
+      if (!/[a-zà-ÿ]{2,}/i.test(name)) return;
+      const key = `${normalizeText(name)}|${level ?? ''}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push({ name, level });
+    });
+  return out;
+};
+const formatCompactPt = (num) => {
+  const n = Number(num);
+  if (!Number.isFinite(n)) return '—';
+  const abs = Math.abs(n);
+  if (abs >= 1_000_000) return `${(n / 1_000_000).toLocaleString('pt-BR', { maximumFractionDigits: 1 })} mi`;
+  if (abs >= 10_000) return `${(n / 1_000).toLocaleString('pt-BR', { maximumFractionDigits: 1 })} mil`;
+  return Math.round(n).toLocaleString('pt-BR');
+};
+const escapeHtml = (str) =>
+  String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+
+// --- src/core/storage.js ---
+function deepMerge(defaults, saved) {
+  if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return structuredClone(defaults);
+  const out = {};
+  for (const key of Object.keys(defaults)) {
+    const defVal = defaults[key];
+    const savVal = saved[key];
+    if (defVal && typeof defVal === 'object' && !Array.isArray(defVal)) {
+      out[key] = deepMerge(defVal, savVal);
+    } else if (savVal !== undefined && typeof savVal === typeof defVal) {
+      out[key] = savVal;
+    } else {
+      out[key] = defVal;
+    }
+  }
+  return out;
+}
+function createStorage(win = globalThis.window) {
+  const ls = win?.localStorage;
+
+  const getRaw = (key) => {
+    try {
+      return ls ? ls.getItem(key) : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const setRaw = (key, value) => {
+    try {
+      if (ls) ls.setItem(key, String(value));
+    } catch {
+      // ignore quota / sandbox errors
+    }
+  };
+
+  const getJson = (key, fallback) => {
+    const raw = getRaw(key);
+    if (!raw) return fallback;
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return fallback;
+    }
+  };
+
+  const setJson = (key, value) => {
+    try {
+      setRaw(key, JSON.stringify(value));
+    } catch {
+      // ignore serialization errors
+    }
+  };
+
+  const loadConfig = () => {
+    const saved = getJson(STORAGE_KEYS.CONFIG, null);
+    return deepMerge(DEFAULT_CONFIG, saved);
+  };
+
+  const saveConfig = (cfg) => {
+    setJson(STORAGE_KEYS.CONFIG, cfg);
+    try {
+      if (globalThis.chrome?.storage?.local) {
+        globalThis.chrome.storage.local.set({ [STORAGE_KEYS.CONFIG]: cfg });
+      }
+    } catch {
+      // ignore outside extension context
+    }
+  };
+
+  return {
+    getRaw,
+    setRaw,
+    getJson,
+    setJson,
+    loadConfig,
+    saveConfig,
+  };
+}
+
+// --- src/dom/readers.js ---
+function createDomHelpers(doc = globalThis.document, win = globalThis.window, getBridge = () => null) {
+  const $ = (sel, root = doc) => (root && typeof root.querySelector === 'function' ? root.querySelector(sel) : null);
+  const $$ = (sel, root = doc) =>
+    root && typeof root.querySelectorAll === 'function' ? Array.from(root.querySelectorAll(sel)) : [];
+
+  const isInsideHud = (el) => Boolean(el && el.closest && el.closest(`#${HUD_HOST_ID}`));
+
+  const isVisible = (el) => {
+    if (!el || !el.isConnected || isInsideHud(el)) return false;
+    if (el.hidden || el.classList?.contains?.('hidden') || el.getAttribute?.('aria-hidden') === 'true') {
+      return false;
+    }
+    const style = win?.getComputedStyle ? win.getComputedStyle(el) : null;
+    if (style) {
+      if (style.display === 'none' || style.visibility === 'hidden' || style.pointerEvents === 'none') {
+        return false;
+      }
+      const op = parseFloat(style.opacity);
+      if (Number.isFinite(op) && op < 0.15) return false;
+    }
+    if (el.offsetParent === null && (!style || style.position !== 'fixed')) {
+      return false;
+    }
+    if (typeof el.getBoundingClientRect === 'function') {
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return false;
+    }
+    return true;
+  };
+
+  const isInteractable = (el) => {
+    if (!isVisible(el)) return false;
+    if (el.disabled || el.getAttribute?.('aria-disabled') === 'true') return false;
+    const style = win?.getComputedStyle ? win.getComputedStyle(el) : null;
+    if (!style) return true;
+    const op = parseFloat(style.opacity);
+    return style.pointerEvents !== 'none' && (!Number.isFinite(op) || op >= 0.45);
+  };
+
+  const getDirectText = (el) => {
+    if (!el || !el.childNodes) return '';
+    let out = '';
+    for (const n of el.childNodes) {
+      if (n.nodeType === 3) out += n.textContent;
+    }
+    return out.trim() || (el.textContent || '').trim();
+  };
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const randomDelay = (min = 90, max = 210) => Math.floor(Math.random() * (max - min + 1)) + min;
+
+  const waitFor = async (fn, timeoutMs = 3600, pollMs = 90, isAlive = () => true) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (!isAlive()) return null;
+      const res = fn();
+      if (res) return res;
+      await sleep(pollMs);
+    }
+    return null;
+  };
+
+  const playTone = (freq = 880, dur = 0.15) => {
+    try {
+      const Ctx = win?.AudioContext || win?.webkitAudioContext;
+      if (!Ctx) return;
+      const ctx = new Ctx();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = freq;
+      gain.gain.value = 0.08;
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.onended = () => {
+        try {
+          ctx.close?.();
+        } catch {
+          // ignore
+        }
+      };
+      osc.start();
+      osc.stop(ctx.currentTime + dur);
+    } catch {
+      // ignore blocked audio
+    }
+  };
+
+  const playChime = async (notes = [784, 988, 1175]) => {
+    for (const n of notes) {
+      playTone(n, 0.12);
+      await sleep(130);
+    }
+  };
+
+  const getTrainerInfo = () => {
+    const b = getBridge();
+    return {
+      level: parseNumber($(SEL.trLevel)?.textContent) ?? b?.level ?? null,
+      gold: parseNumber($(SEL.trGold)?.textContent),
+      diamonds: parseNumber($(SEL.trDiamonds)?.textContent),
+      gems: parseNumber($(SEL.trGems)?.textContent),
+    };
+  };
+
+  const getActivePokemon = () => {
+    const card = $(SEL.ativoCard);
+    if (!card || !isVisible(card)) return null;
+
+    const nameEl = $(SEL.ativoNome, card);
+    const lvEl = $(SEL.ativoLv, card);
+    const name = getDirectText(nameEl) || 'Desconhecido';
+    const level = parseLevel(lvEl?.textContent) ?? parseNumber(lvEl?.textContent) ?? 1;
+
+    const types = [];
+    $$(SEL.ativoTipo, card).forEach((el) => {
+      const t = canonicalizeType(el.textContent);
+      if (t && !types.includes(t)) types.push(t);
+    });
+
+    const subTxt = $(SEL.ativoSub, card)?.textContent || '';
+    const powerMatch = subTxt.match(/poder\s+([\d.]+)/i);
+    const power = powerMatch ? parseNumber(powerMatch[1]) : null;
+
+    const hpTxt = $(SEL.hpSpan, card)?.textContent || '';
+    const hpMatch = hpTxt.match(/([\d.]+)\s*\/\s*([\d.]+)/);
+    const hpCurrent = hpMatch ? parseNumber(hpMatch[1]) : null;
+    const hpMax = hpMatch ? parseNumber(hpMatch[2]) : null;
+
+    let hpPercent = null;
+    if (hpCurrent !== null && hpMax) {
+      hpPercent = Math.round((hpCurrent / hpMax) * 100);
+    } else {
+      const fillW = $(SEL.hpFill, card)?.style?.width || '';
+      if (fillW.endsWith('%')) {
+        const parsed = parseFloat(fillW);
+        if (Number.isFinite(parsed)) hpPercent = Math.round(parsed);
+      }
+    }
+
+    return { name, level, types, power, hpCurrent, hpMax, hpPercent };
+  };
+
+  const getTeamPokemons = () => {
+    const list = $(SEL.teamList);
+    if (!list) return [];
+    return $$(SEL.teamRow, list).map((el, idx) => {
+      const id = el.getAttribute('data-id') || String(idx);
+      const isActive = el.classList.contains('ativo');
+      const name = getDirectText($(SEL.teamRowName, el)) || 'Pokémon';
+      const level = parseLevel($(SEL.teamRowLv, el)?.textContent) ?? 1;
+      const titleAttr = el.getAttribute('title') || '';
+      const powerMatch = titleAttr.match(/poder\s+([\d.]+)/i);
+      const power = powerMatch ? parseNumber(powerMatch[1]) : null;
+
+      const types = [];
+      titleAttr.split(/[\s/·,|]+/).forEach((tok) => {
+        const canonical = canonicalizeType(tok);
+        if (canonical && !types.includes(canonical)) types.push(canonical);
+      });
+
+      const hpStyle = ($(SEL.teamRowHpFill, el)?.style?.width || '').trim();
+      const parsedHp = hpStyle ? parseFloat(hpStyle) : NaN;
+      const hpPercent = Number.isFinite(parsedHp) ? Math.round(parsedHp) : 100;
+
+      return { el, id, key: `${id}_${name}`, name, level, power, types, hpPercent, isActive };
+    });
+  };
+
+  const isTeamAllDead = () => {
+    const b = getBridge();
+    if (b?.hasState && b.teamCount > 0) {
+      return Boolean(b.teamAllDead);
+    }
+    const active = getActivePokemon();
+    const team = getTeamPokemons();
+    if (team.length > 0) {
+      const allTeamZero = team.every((p) => p.hpPercent <= 0);
+      if (allTeamZero) return true;
+    }
+    if (active && active.hpCurrent === 0 && (team.length <= 1 || team.every((p) => p.hpPercent <= 0))) {
+      return true;
+    }
+    return false;
+  };
+
+  const readSessionPanel = () => {
+    const panel = $(SEL.sessionPanel);
+    if (!panel || !$('b[data-k]', panel)) return null;
+
+    const getK = (k, signed = false) => {
+      const el = $(`b[data-k="${k}"]`, panel);
+      if (!el) return 0;
+      return (signed ? parseSignedNumber(el.textContent) : parseNumber(el.textContent)) ?? 0;
+    };
+    const sumPrefix = (prefix) =>
+      $$(`b[data-k^="${prefix}"]`, panel).reduce((acc, el) => acc + (parseNumber(el.textContent) ?? 0), 0);
+    const getById = (id, signed = false) => {
+      const el = $(`#${id}`, panel);
+      if (!el) return 0;
+      return (signed ? parseSignedNumber(el.textContent) : parseNumber(el.textContent)) ?? 0;
+    };
+
+    const lugar = ($('.ss-lugar', panel)?.textContent || '').replace('·', '').trim();
+    return {
+      xpBonusText: $('.bxp-total b', panel)?.textContent?.trim() || '+0%',
+      lugar,
+      xpTreinador: getK('xpTreinador'),
+      xpPokemon: getK('xpPokemon'),
+      gold: getK('gold'),
+      abates: getK('abates'),
+      capturas: getK('capturas'),
+      lucro: getK('lucro', true),
+      shiniesVistos: getK('shiniesVistos'),
+      shinies: getK('shinies'),
+      pocoesUsadas: sumPrefix('pocao:'),
+      revivesUsados: sumPrefix('revive:'),
+      xpPokemonH: getById('sessao-xp-pokemon-h'),
+      goldH: getById('sessao-gold-h'),
+      lucroH: getById('sessao-lucro-h', true),
+      abatesH: getById('sessao-abates-h'),
+      tempo: $('#sessao-tempo', panel)?.textContent?.trim() || '0:00:00',
+    };
+  };
+
+  const getCurrentHunt = () => {
+    const b = getBridge();
+    // Se a ponte confirma que estamos no Centro Pokémon ou com o time todo desmaiado, NÃO estamos em hunt ativa!
+    if (b?.hasState && b.noCentro) return null;
+    if (isTeamAllDead()) return null;
+
+    const snap = readSessionPanel();
+    if (snap?.lugar && normalizeText(snap.lugar).includes('centro')) {
+      return null;
+    }
+
+    const el = $(SEL.hudHunt);
+    if (el && isVisible(el)) {
+      const text = (el.textContent || '').trim();
+      const norm = normalizeText(text);
+      if (text && norm !== 'centro' && !norm.includes('centro medico') && !norm.includes('centro pokemon')) {
+        const match = text.match(/^(.+?)\s*·\s*n[ií]vel\s*([\d.]+)$/i);
+        if (match) {
+          return {
+            key: text,
+            slug: b?.huntSlug || null,
+            pokeId: el.getAttribute('data-poke-id') || null,
+            targetName: match[1].trim(),
+            targetLevel: parseNumber(match[2]) ?? 1,
+          };
+        }
+      }
+    }
+
+    // Fallback pela ponte caso o HUD nativo esteja compacto/oculto
+    if (b?.hasState && !b.noCentro && b.huntSlug) {
+      const catalogEntry = (b.hunts || []).find((h) => h.slug === b.huntSlug);
+      return {
+        key: catalogEntry ? `${catalogEntry.nome} · nível ${catalogEntry.nivel}` : b.huntSlug,
+        slug: b.huntSlug,
+        pokeId: null,
+        targetName: catalogEntry?.nome || b.huntSlug,
+        targetLevel: catalogEntry?.nivel || 1,
+      };
+    }
+
+    return null;
+  };
+
+  const getSeasonalDayType = () => {
+    const btn = $(SEL.seasonalDayBtn);
+    if (!btn) return null;
+    const direct = canonicalizeType(btn.getAttribute('data-tipo'));
+    if (direct) return direct;
+    const imgSrc = $('img', btn)?.getAttribute('src') || '';
+    const m = imgSrc.match(/\/tipos\/([a-z]+)\./i);
+    if (m && VALID_TYPES.has(m[1].toUpperCase())) return m[1].toUpperCase();
+    const probe = normalizeText(btn.getAttribute('title') || btn.textContent || '');
+    for (const [dayLabel, type] of Object.entries(SEASONAL_DAYS)) {
+      if (probe.includes(dayLabel)) return type;
+    }
+    return null;
+  };
+
+  const isInSpecialArena = () => {
+    const b = getBridge();
+    if (b?.hasState && b.noCentro) return false;
+    if (b?.hasState && b.inSpecial) return true;
+    const snap = readSessionPanel();
+    if (snap?.lugar) {
+      const loc = normalizeText(snap.lugar);
+      if (loc.includes('boss') || loc.includes('mistica') || loc.includes('safari') || loc.includes('raid') || loc.includes('torre')) {
+        return true;
+      }
+    }
+    for (const btn of $$('button')) {
+      if (isInsideHud(btn) || !isInteractable(btn)) continue;
+      const txt = normalizeText(btn.textContent);
+      if (txt.includes('abandonar arena') || txt.includes('sair de casa') || txt.includes('sair da torre')) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const isAtPokemonCenter = () => {
+    const b = getBridge();
+    if (b?.hasState) {
+      if (isInSpecialArena()) return false;
+      return Boolean(b.noCentro || b.teamAllDead);
+    }
+
+    const loggedIn = Boolean(getActivePokemon() || $(SEL.trLevel)?.textContent?.trim());
+    if (!loggedIn) return false;
+    if (isInSpecialArena()) return false;
+    if (isTeamAllDead()) return true;
+
+    const hunt = getCurrentHunt();
+    if (hunt) return false;
+
+    const snap = readSessionPanel();
+    if (snap?.lugar && normalizeText(snap.lugar).includes('centro')) {
+      return true;
+    }
+    return true;
+  };
+
+  const getBallInventory = () => {
+    const opts = $(SEL.autoBallOpts);
+    if (opts) {
+      const chips = $$(SEL.autoChip, opts);
+      if (chips.length > 0) {
+        const counts = chips.map((c) => parseNumber($(SEL.chipQty, c)?.textContent ?? c.textContent) ?? 0);
+        return { counts, total: counts.reduce((a, b) => a + b, 0), chips };
+      }
+    }
+    const host = $(SEL.caidosBallsHost);
+    if (host) {
+      const btns = $$(SEL.caidosBallBtn, host);
+      if (btns.length > 0) {
+        const counts = [0, 0, 0, 0, 0];
+        btns.forEach((btn, idx) => {
+          const title = normalizeText(btn.getAttribute('title') || '');
+          const imgSrc = normalizeText($('img', btn)?.getAttribute('src') || '');
+          const found = BALL_MATCHERS.find((m) => title.includes(m.token) || imgSrc.includes(m.img));
+          const pos = found ? found.idx : idx;
+          if (pos < counts.length) counts[pos] = parseNumber(btn.getAttribute('title') || btn.textContent) ?? 0;
+        });
+        return { counts, total: counts.reduce((a, b) => a + b, 0), chips: [] };
+      }
+    }
+    return { counts: null, total: null, chips: [] };
+  };
+
+  /**
+   * Busca botão/link pelo texto visível OU aria-label OU title (corrige botões com ícone cujo textContent é só espaço/quebra de linha).
+   */
+  const findClickableByText = (text, root = doc, exact = false) => {
+    if (!root || typeof root.querySelectorAll !== 'function') return null;
+    const needle = normalizeText(text);
+    const matches = (el) => {
+      const candidates = [
+        normalizeText(el.textContent),
+        normalizeText(el.getAttribute?.('aria-label')),
+        normalizeText(el.getAttribute?.('title')),
+      ].filter(Boolean);
+      return candidates.some((c) => (exact ? c === needle : c.includes(needle)));
+    };
+    const primary = $$('button, a, [role="button"]', root).filter((el) => !isInsideHud(el) && isInteractable(el) && matches(el));
+    if (primary.length > 0) {
+      primary.sort((a, b) => (a.textContent || '').trim().length - (b.textContent || '').trim().length);
+      return primary[0];
+    }
+    return null;
+  };
+
+  const findMenuButtonByImg = (srcPart) =>
+    $$('button').find((b) => !isInsideHud(b) && isInteractable(b) && Boolean($(`img[src*="${srcPart}"]`, b))) || null;
+
+  const getVisibleModal = () => {
+    const modals = $$(SEL.modal).filter(isVisible);
+    return modals[modals.length - 1] || null;
+  };
+
+  const closeActiveModal = async () => {
+    const closeById = $(SEL.modalClose);
+    if (closeById && isInteractable(closeById)) {
+      closeById.click();
+      await waitFor(() => !getVisibleModal(), 1300);
+      await sleep(randomDelay(140, 220));
+      return;
+    }
+    const modal = getVisibleModal();
+    if (!modal) return;
+
+    const closeBtn =
+      $('.modal-acoes button', modal) ||
+      $$('button, a', modal).find((b) => {
+        if (!isInteractable(b)) return false;
+        const t = normalizeText(b.textContent);
+        const aria = normalizeText(b.getAttribute('aria-label'));
+        return t === 'x' || t === '×' || t === '✕' || t === 'fechar' || aria.includes('fechar') || aria.includes('close');
+      });
+
+    if (closeBtn && isInteractable(closeBtn)) {
+      closeBtn.click();
+    } else {
+      doc.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
+    }
+    await waitFor(() => !getVisibleModal(), 1300);
+    await sleep(randomDelay(140, 220));
+  };
+
+  return {
+    doc,
+    win,
+    $,
+    $$,
+    isInsideHud,
+    isVisible,
+    isInteractable,
+    getDirectText,
+    sleep,
+    randomDelay,
+    waitFor,
+    playTone,
+    playChime,
+    getTrainerInfo,
+    getActivePokemon,
+    getTeamPokemons,
+    isTeamAllDead,
+    getCurrentHunt,
+    readSessionPanel,
+    getSeasonalDayType,
+    isInSpecialArena,
+    isAtPokemonCenter,
+    getBallInventory,
+    findClickableByText,
+    findMenuButtonByImg,
+    getVisibleModal,
+    closeActiveModal,
+  };
+}
+
+// --- src/dom/map-navigator.js ---
+const computeMaxSafeLevel = (trainerLv, pokeLv, margin = 2) => {
+  const p = Number.isFinite(pokeLv) ? pokeLv : 1;
+  const t = Number.isFinite(trainerLv) ? trainerLv : p;
+  const m = Number.isFinite(margin) ? margin : 0;
+  return Math.max(1, Math.min(t, p + m));
+};
+const getMarkerSignature = (btn, regionName) => {
+  const left = btn.style?.left || '';
+  const top = btn.style?.top || '';
+  const title = btn.getAttribute?.('title') || btn.getAttribute?.('aria-label') || '';
+  const level = parseLevel(btn.textContent) ?? 0;
+  return `${regionName}::${level}::${left},${top}::${title}`;
+};
+const isTravelConfirmText = (txt) => {
+  const t = normalizeText(txt);
+  return t === 'ir' || t.includes('viajar') || t.includes('cacar') || t.includes('entrar');
+};
+const isMapModalOpen = (dom) => {
+  const modal = dom.getVisibleModal();
+  return Boolean(modal && dom.$(SEL.mapBar, modal));
+};
+function findMapOpenButton(dom) {
+  const byId = dom.$('#btn-mapa');
+  if (byId && dom.isInteractable(byId)) return byId;
+  return (
+    dom.findMenuButtonByImg('menu-mapa') ||
+    dom.findMenuButtonByImg('mapa') ||
+    dom.findClickableByText('Mapa')
+  );
+}
+async function openMapModal(ctx) {
+  const { dom, isAlive } = ctx;
+  if (isMapModalOpen(dom)) return dom.getVisibleModal();
+  if (dom.getVisibleModal()) await dom.closeActiveModal();
+
+  const mapBtn = findMapOpenButton(dom);
+  if (!mapBtn) return null;
+  mapBtn.click();
+
+  const modal = await dom.waitFor(() => (isMapModalOpen(dom) ? dom.getVisibleModal() : null), 3600, 90, isAlive);
+  if (modal) await dom.sleep(dom.randomDelay(200, 320));
+  return modal;
+}
+async function ensureMapViewMode(dom, modal, modeLabel = 'MAPA') {
+  const btns = dom.$$(SEL.mapViewModeBtns, modal);
+  const target = btns.find((b) => normalizeText(b.textContent) === normalizeText(modeLabel));
+  if (target && !target.classList.contains('on') && dom.isInteractable(target)) {
+    target.click();
+    await dom.sleep(dom.randomDelay(180, 280));
+  }
+}
+async function applyMapFilters(
+  ctx,
+  modal,
+  { pokemonTypes = [], useTypeAdvantage = false, onlyUnlocked = true, pokedexFilter = null } = {}
+) {
+  const { dom, isAlive } = ctx;
+  const bar = dom.$(SEL.mapBar, modal);
+  if (!bar) return;
+
+  const tipoBtn = dom.$$('button', bar).find((b) => normalizeText(b.textContent).startsWith('tipo'));
+  if (tipoBtn && dom.isInteractable(tipoBtn)) {
+    const openTipo = async () => {
+      if (!dom.findClickableByText('todos os tipos', modal, true)) {
+        tipoBtn.click();
+        await dom.waitFor(() => dom.findClickableByText('todos os tipos', modal, true), 1200, 80, isAlive);
+        await dom.sleep(110);
+      }
+    };
+    await openTipo();
+    const resetBtn = dom.findClickableByText('todos os tipos', modal, true);
+    if (resetBtn) {
+      resetBtn.click();
+      await dom.sleep(130);
+    }
+    if (useTypeAdvantage && pokemonTypes.length > 0) {
+      await openTipo();
+      for (const type of pokemonTypes) {
+        const ptLabel = TYPE_LABELS_PT[type] || type;
+        const opt =
+          dom.findClickableByText(ptLabel, modal, true) ||
+          dom.findClickableByText(type, modal, true);
+        if (opt) {
+          opt.click();
+          await dom.sleep(110);
+        }
+      }
+      const weakBtn = dom.findClickableByText('Fraco contra', modal, true);
+      if (weakBtn) {
+        weakBtn.click();
+        await dom.sleep(130);
+      }
+    }
+    if (dom.findClickableByText('todos os tipos', modal, true)) {
+      tipoBtn.click();
+      await dom.sleep(110);
+    }
+  }
+
+  const dexBtn = dom.$$('button', bar).find((b) => normalizeText(b.textContent).startsWith('pokedex'));
+  if (dexBtn && dom.isInteractable(dexBtn)) {
+    const wanted = pokedexFilter || 'Todos';
+    if (!normalizeText(dexBtn.textContent).includes(normalizeText(wanted))) {
+      dexBtn.click();
+      const opt = await dom.waitFor(
+        () => dom.findClickableByText(wanted, modal, wanted === 'Todos'),
+        1200,
+        80,
+        isAlive
+      );
+      if (opt) {
+        opt.click();
+        await dom.sleep(130);
+      } else {
+        dexBtn.click();
+        await dom.sleep(100);
+      }
+    }
+  }
+
+  if (onlyUnlocked) {
+    const nivelBtn = dom.$$('button', bar).find((b) => normalizeText(b.textContent).startsWith('nivel'));
+    if (nivelBtn && dom.isInteractable(nivelBtn)) {
+      const findCb = () =>
+        dom.$$('input[type="checkbox"]', modal).find((cb) => {
+          const holder = cb.closest('label, div');
+          return normalizeText(holder?.textContent).includes('liberadas') && dom.isVisible(cb);
+        });
+      if (!findCb()) {
+        nivelBtn.click();
+        await dom.waitFor(findCb, 1200, 80, isAlive);
+        await dom.sleep(110);
+      }
+      const cb = findCb();
+      if (cb && !cb.checked) {
+        cb.click();
+        await dom.sleep(130);
+      }
+      if (findCb()) {
+        nivelBtn.click();
+        await dom.sleep(100);
+      }
+    }
+  }
+}
+async function collectMapCandidates(
+  ctx,
+  modal,
+  { poke = null, maxLevelOverride = null, useTypeAdvantage = false, pokedexFilter = null, ascending = false } = {}
+) {
+  const { config, dom } = ctx;
+  await ensureMapViewMode(dom, modal, 'MAPA');
+  await applyMapFilters(ctx, modal, {
+    pokemonTypes: poke?.types || [],
+    useTypeAdvantage,
+    onlyUnlocked: true,
+    pokedexFilter,
+  });
+
+  const pokeLv = poke?.level ?? 1;
+  const trainerLv = dom.getTrainerInfo()?.level ?? pokeLv;
+  const maxLv =
+    maxLevelOverride !== null
+      ? maxLevelOverride
+      : computeMaxSafeLevel(trainerLv, pokeLv, config.grind.maxLevelAbovePoke);
+
+  const regions = dom.$$(SEL.mapRegionUnlocked, modal);
+  const candidates = [];
+
+  for (const regBtn of regions) {
+    const regionName = (regBtn.textContent || '').split('\n')[0].trim();
+    if (!regBtn.classList.contains('on')) {
+      regBtn.click();
+      await dom.sleep(dom.randomDelay(200, 310));
+    }
+    const markers = dom.$$(SEL.mapMarkerUnlocked, modal).filter(dom.isInteractable);
+    markers.forEach((btn, idx) => {
+      const areaLevel = parseLevel(btn.textContent) ?? 1;
+      if (areaLevel > maxLv) return;
+      const title = btn.getAttribute('title') || btn.getAttribute('aria-label') || (btn.textContent || '').trim();
+      candidates.push({
+        regionName,
+        areaLevel,
+        title,
+        labelText: (btn.textContent || '').replace(/\s+/g, ' ').trim(),
+        indexInRegion: idx,
+        signature: getMarkerSignature(btn, regionName),
+        isCurrent: btn.classList.contains('on'),
+      });
+    });
+  }
+
+  candidates.sort((a, b) => (ascending ? a.areaLevel - b.areaLevel : b.areaLevel - a.areaLevel));
+  return candidates;
+}
+async function travelToCandidate(ctx, meta) {
+  const { config, state, dom, isAlive } = ctx;
+  if (!meta) return false;
+  if (config.capture.shinyGuard && state.shinyOnScreen) return false;
+
+  const cooldownLeft = 10500 - (Date.now() - (state.lastAreaSwitchAt || 0));
+  if (cooldownLeft > 0) {
+    ctx.setNote(`Aguardando trava de mapa (${(cooldownLeft / 1000).toFixed(1)}s)...`);
+    await dom.sleep(cooldownLeft);
+  }
+  if (config.capture.shinyGuard && state.shinyOnScreen) return false;
+
+  const modal = await openMapModal(ctx);
+  if (!modal) return false;
+
+  await ensureMapViewMode(dom, modal, 'MAPA');
+  await applyMapFilters(ctx, modal, { useTypeAdvantage: false, onlyUnlocked: true, pokedexFilter: null });
+
+  const regBtn = dom.$$(SEL.mapRegionUnlocked, modal).find((b) =>
+    normalizeText(b.textContent).startsWith(normalizeText(meta.regionName))
+  );
+  if (!regBtn) {
+    await dom.closeActiveModal();
+    return false;
+  }
+  if (!regBtn.classList.contains('on')) {
+    regBtn.click();
+    await dom.sleep(dom.randomDelay(200, 310));
+  }
+
+  const markers = dom.$$(SEL.mapMarkerUnlocked, modal).filter(dom.isInteractable);
+  let targetBtn = markers.find((b) => getMarkerSignature(b, meta.regionName) === meta.signature);
+  if (!targetBtn && meta.title) {
+    targetBtn = markers.find(
+      (b) =>
+        normalizeText(b.getAttribute('title') || b.textContent) === normalizeText(meta.title) &&
+        (parseLevel(b.textContent) ?? 0) === meta.areaLevel
+    );
+  }
+  if (!targetBtn && markers[meta.indexInRegion]) targetBtn = markers[meta.indexInRegion];
+
+  if (!targetBtn) {
+    await dom.closeActiveModal();
+    return false;
+  }
+
+  if (targetBtn.classList.contains('on') && dom.getCurrentHunt()) {
+    await dom.closeActiveModal();
+    state.lastMarkerMeta = meta;
+    return true;
+  }
+
+  const prevHuntKey = dom.getCurrentHunt()?.key || null;
+  targetBtn.click();
+
+  const ok = await dom.waitFor(
+    () => {
+      if (!dom.getVisibleModal() && dom.getCurrentHunt()) return true;
+      const nowKey = dom.getCurrentHunt()?.key || null;
+      if (nowKey && nowKey !== prevHuntKey) return true;
+      const activeModal = dom.getVisibleModal();
+      if (activeModal) {
+        const confirmBtn =
+          dom.$(SEL.confirmarSim) ||
+          dom.$$('button', activeModal).find((b) => {
+            if (!dom.isInteractable(b) || b.closest(SEL.mapBar) || b.closest(SEL.mapWorld)) return false;
+            return isTravelConfirmText(b.textContent);
+          });
+        if (confirmBtn && dom.isInteractable(confirmBtn)) confirmBtn.click();
+      }
+      return false;
+    },
+    2900,
+    130,
+    isAlive
+  );
+
+  if (dom.getVisibleModal()) await dom.closeActiveModal();
+  if (ok) {
+    state.lastAreaSwitchAt = Date.now();
+    state.lastMarkerMeta = meta;
+    ctx.rememberLastHunt(dom.getCurrentHunt(), meta);
+    await dom.sleep(dom.randomDelay(260, 420));
+  }
+  return Boolean(ok);
+}
+
+// --- src/modules/hunt-advisor.js ---
+function isCatalogHuntUnlocked(hunt, trainerLevel = 0, unlockedSlugs = []) {
+  if (!hunt || !hunt.slug) return false;
+  if (String(hunt.area || '').toLowerCase() === 'outland') return false;
+  if (trainerLevel > 0 && Number(hunt.nivel || 0) > trainerLevel) return false;
+  if (hunt.requer && Array.isArray(unlockedSlugs) && unlockedSlugs.length > 0) {
+    if (!unlockedSlugs.includes(String(hunt.slug))) return false;
+  }
+  return true;
+}
+
+let speciesCachePromise = null;
+let speciesMapById = new Map();
+let speciesMapByName = new Map();
+
+/**
+ * Carrega o catálogo estático de espécies do próprio domínio do jogo (/assets/creatures.json)
+ * apenas 1 vez por sessão para obter os tipos reais (type1/type2) de cada Pokémon das hunts.
+ */
+function getSpeciesCatalogSize() {
+  return speciesMapById.size;
+}
+async function loadSpeciesTypeCatalog(fetchFn = globalThis.fetch) {
+  if (speciesMapById.size > 0) {
+    return { byId: speciesMapById, byName: speciesMapByName };
+  }
+  if (speciesCachePromise) return speciesCachePromise;
+  if (typeof fetchFn !== 'function') {
+    return { byId: speciesMapById, byName: speciesMapByName };
+  }
+
+  speciesCachePromise = (async () => {
+    const urls = ['/assets/creatures.json', '/assets/creatures-novos.json'];
+    const results = await Promise.all(
+      urls.map((u) =>
+        fetchFn(u)
+          .then((r) => (r && r.ok ? r.json() : null))
+          .catch(() => null)
+      )
+    );
+    const byId = new Map();
+    const byName = new Map();
+    for (const part of results) {
+      const list = part?.creatures;
+      if (!Array.isArray(list)) continue;
+      for (const c of list) {
+        if (!c) continue;
+        const types = [canonicalizeType(c.type1), canonicalizeType(c.type2)].filter(Boolean);
+        if (types.length === 0) continue;
+        const entry = {
+          pokeId: c.pokeId != null ? Number(c.pokeId) : null,
+          name: String(c.name || ''),
+          types,
+        };
+        if (entry.pokeId != null && !Number.isNaN(entry.pokeId)) {
+          byId.set(entry.pokeId, entry);
+        }
+        if (entry.name) {
+          byName.set(normalizeText(entry.name), entry);
+        }
+      }
+    }
+    if (byId.size > 0) {
+      speciesMapById = byId;
+      speciesMapByName = byName;
+    } else {
+      speciesCachePromise = null;
+    }
+    return { byId: speciesMapById, byName: speciesMapByName };
+  })();
+
+  return speciesCachePromise;
+}
+
+/**
+ * Calcula o multiplicador de ataque oficial do pokeidle.io (HUNT_AMP: 0, 0.167, 0.333, 1, 2.5, 5.5)
+ * considerando o melhor tipo ofensivo do atacante contra os tipos do defensor.
+ */
+function calcMatchupAmp(attackerTypes, defenderTypes) {
+  const atks = (attackerTypes || []).map(canonicalizeType).filter(Boolean);
+  const defs = (defenderTypes || []).map(canonicalizeType).filter(Boolean);
+  if (atks.length === 0 || defs.length === 0) return 1;
+
+  let best = 0;
+  for (const atk of atks) {
+    const chart = TYPE_CHART[atk] || {};
+    let raw = 1;
+    for (const def of defs) {
+      const f = chart[def];
+      raw *= f !== undefined ? f : 1;
+    }
+    const amp = HUNT_AMP[raw] !== undefined ? HUNT_AMP[raw] : raw;
+    if (amp > best) best = amp;
+  }
+  return best;
+}
+
+/**
+ * Avalia uma hunt específica para o Pokémon ativo:
+ * - offMult: média ponderada do multiplicador de dano que o seu Pokémon causa nos selvagens da hunt
+ * - defMult: média ponderada do dano que os selvagens causam no seu Pokémon
+ * - score: pontuação combinando XP base do nível × velocidade de abate (offMult) ÷ risco defensivo (defMult)
+ */
+function evaluateHuntForPokemon(
+  hunt,
+  poke,
+  { byId = speciesMapById, byName = speciesMapByName, focusMode = 'xp', preferTypeAdvantage = true } = {}
+) {
+  const pokeTypes = (poke?.types || []).map(canonicalizeType).filter(Boolean);
+  const pokeLv = Math.max(1, Number(poke?.level) || 1);
+  const huntLv = Math.max(1, Number(hunt?.nivel) || 1);
+
+  const speciesList = Array.isArray(hunt?.especies) ? hunt.especies : [];
+  let weightSum = 0;
+  let offWeighted = 0;
+  let defWeighted = 0;
+  const matchedTypesSet = new Set();
+
+  for (const sp of speciesList) {
+    const w = Math.max(1, Number(sp?.pontos) || 1);
+    const info =
+      (sp?.pokeId != null && byId?.get(Number(sp.pokeId))) ||
+      (sp?.nome && byName?.get(normalizeText(sp.nome))) ||
+      null;
+
+    if (!info || !info.types?.length) continue;
+    info.types.forEach((t) => matchedTypesSet.add(t));
+
+    const off = calcMatchupAmp(pokeTypes, info.types);
+    const def = calcMatchupAmp(info.types, pokeTypes);
+    offWeighted += off * w;
+    defWeighted += def * w;
+    weightSum += w;
+  }
+
+  // Fallback pelo nome da hunt caso `especies` não venha preenchido
+  if (weightSum === 0 && hunt?.nome) {
+    const info = byName?.get(normalizeText(hunt.nome));
+    if (info && info.types?.length) {
+      info.types.forEach((t) => matchedTypesSet.add(t));
+      offWeighted = calcMatchupAmp(pokeTypes, info.types);
+      defWeighted = calcMatchupAmp(info.types, pokeTypes);
+      weightSum = 1;
+    }
+  }
+
+  const offMult = weightSum > 0 ? +(offWeighted / weightSum).toFixed(2) : 1;
+  const defMult = weightSum > 0 ? +(defWeighted / weightSum).toFixed(2) : 1;
+
+  const baseXp = xpBaseByLevel(huntLv);
+  const levelGap = huntLv - pokeLv;
+  // Penalidade se a hunt for muito acima do nível do Pokémon (mais chance de morrer)
+  const levelRisk = levelGap > 0 ? 1 + levelGap * 0.14 : 1;
+  // Fator ofensivo: se preferTypeAdvantage está ligado, 2.5× e 5.5× dão ganho real enorme de kills/min;
+  // dano resistido (< 1×) derruba fortemente o score (ex: Grass batendo em Bug/Metapod!)
+  const offFactor = preferTypeAdvantage ? Math.pow(Math.max(0.1, offMult), 1.25) : Math.max(0.2, offMult);
+  // Fator defensivo: penaliza sofrer 2.5× / 5.5× (especialmente no modo seguro)
+  const defPenalty =
+    focusMode === 'seguro'
+      ? Math.pow(Math.max(0.5, defMult), 1.4)
+      : Math.pow(Math.max(0.6, defMult), 0.75);
+
+  let score = (baseXp * offFactor) / (defPenalty * levelRisk);
+
+  if (focusMode === 'seguro' && (defMult > 1.2 || huntLv > pokeLv)) {
+    score *= 0.35;
+  }
+
+  return {
+    slug: hunt.slug,
+    nome: hunt.nome || hunt.slug,
+    nivel: huntLv,
+    regiao: hunt.regiao || hunt.area || 'Kanto',
+    offMult,
+    defMult,
+    defenderTypes: [...matchedTypesSet].slice(0, 3),
+    score: Math.round(score * 10) / 10,
+  };
+}
+
+/**
+ * Ranqueia todas as hunts liberadas para o Pokémon ativo (da melhor para a pior).
+ */
+function rankHuntsForPokemon(
+  hunts,
+  poke,
+  {
+    trainerLevel = 1,
+    unlockedSlugs = [],
+    maxLevel = null,
+    focusMode = 'xp',
+    preferTypeAdvantage = true,
+    excludeSlug = null,
+    byId = speciesMapById,
+    byName = speciesMapByName,
+  } = {}
+) {
+  const list = Array.isArray(hunts) ? hunts : [];
+  const safeTrainerLv = Math.max(1, Number(trainerLevel) || Number(poke?.level) || 1);
+  const ceiling = maxLevel != null ? Math.max(1, Number(maxLevel)) : safeTrainerLv;
+
+  return list
+    .filter((h) => {
+      if (!isCatalogHuntUnlocked(h, safeTrainerLv, unlockedSlugs)) return false;
+      if (Number(h.nivel || 1) > ceiling) return false;
+      if (excludeSlug && h.slug === excludeSlug) return false;
+      return true;
+    })
+    .map((h) =>
+      evaluateHuntForPokemon(h, poke, {
+        byId,
+        byName,
+        focusMode,
+        preferTypeAdvantage,
+      })
+    )
+    .sort((a, b) => b.score - a.score || b.offMult - a.offMult || b.nivel - a.nivel);
+}
+
+// --- src/modules/pokemon-rater.js ---
+const MAX_TOTAL_IV = 186; // 6 stats × 31
+
+/**
+ * Extrai a soma total de IVs (0..186) e os 6 IVs individuais quando disponíveis.
+ */
+function extractIvSummary(pk) {
+  if (!pk || typeof pk !== 'object') {
+    return { total: null, pct: null, breakdown: null };
+  }
+
+  let breakdown = null;
+  let sumFromObj = null;
+  if (pk.ivs && typeof pk.ivs === 'object') {
+    const hp = Number(pk.ivs.hp);
+    const atk = Number(pk.ivs.atk);
+    const def = Number(pk.ivs.def);
+    const spAtk = Number(pk.ivs.spAtk ?? pk.ivs.spa);
+    const spDef = Number(pk.ivs.spDef ?? pk.ivs.spd);
+    const speed = Number(pk.ivs.speed ?? pk.ivs.spe);
+    const vals = [hp, atk, def, spAtk, spDef, speed];
+    if (vals.every((v) => Number.isFinite(v))) {
+      breakdown = { hp, atk, def, spAtk, spDef, speed };
+      sumFromObj = vals.reduce((a, b) => a + b, 0);
+    }
+  }
+
+  const rawIv = Number(pk.iv);
+  const total = Number.isFinite(rawIv) && rawIv >= 0 ? rawIv : sumFromObj;
+  const pct = total != null ? Math.max(0, Math.min(100, Math.round((total / MAX_TOTAL_IV) * 100))) : null;
+
+  return { total, pct, breakdown };
+}
+
+/**
+ * Calcula uma pontuação composta (0..100) e um Rank (S+, S, A, B, C, D) para o Pokémon.
+ * Usa a Nota oficial do jogo (`nota`) quando disponível, combinada com IV% (0..186), Qualidade (Q) e Potência (P).
+ */
+function ratePokemonStats(pk) {
+  if (!pk || typeof pk !== 'object') return null;
+
+  const { total: ivTotal, pct: ivPct, breakdown } = extractIvSummary(pk);
+  const potencia = Number.isFinite(Number(pk.potencia)) && Number(pk.potencia) > 0 ? Number(pk.potencia) : null;
+  const rawQual = pk.qualidade ?? pk.quality;
+  const qualidade = Number.isFinite(Number(rawQual)) && Number(rawQual) > 0 ? Number(rawQual) : null;
+  const nota = Number.isFinite(Number(pk.nota)) && Number(pk.nota) > 0 ? Number(pk.nota) : null;
+
+  // Normaliza cada sinal disponível para uma escala 0..100 para classificação consistente
+  let score = null;
+  if (nota !== null) {
+    // Nota oficial do pokeidle.io costuma variar ~0.8 (muito fraco) até ~3.0+ (top endgame)
+    score = Math.max(0, Math.min(100, Math.round(((nota - 0.7) / 2.2) * 100)));
+  } else {
+    const parts = [];
+    if (ivPct !== null) parts.push({ val: ivPct, w: 0.55 });
+    if (qualidade !== null) {
+      // Qualidade típica ~0.7 a ~2.0
+      const qNorm = Math.max(0, Math.min(100, ((qualidade - 0.7) / 1.15) * 100));
+      parts.push({ val: qNorm, w: 0.3 });
+    }
+    if (potencia !== null) {
+      // Potência P1..P5
+      const pNorm = Math.max(0, Math.min(100, ((potencia - 1) / 4) * 100));
+      parts.push({ val: pNorm, w: 0.15 });
+    }
+    if (parts.length > 0) {
+      const wSum = parts.reduce((a, p) => a + p.w, 0);
+      score = Math.round(parts.reduce((a, p) => a + p.val * p.w, 0) / wSum);
+    }
+  }
+
+  let rank = '?';
+  let tierClass = 'rank-mid';
+  let verdict = 'Sem dados de IV/Nota ainda';
+
+  if (score !== null) {
+    if (score >= 88 || (nota !== null && nota >= 2.7) || (ivPct !== null && ivPct >= 88 && (nota === null || nota >= 2.4))) {
+      rank = 'S+';
+      tierClass = 'rank-splus';
+      verdict = 'Excelente! Top de linha — vale investir XP e evoluir.';
+    } else if (score >= 74 || (nota !== null && nota >= 2.3)) {
+      rank = 'S';
+      tierClass = 'rank-s';
+      verdict = 'Muito forte! Ótimo Pokémon para evoluir no seu time.';
+    } else if (score >= 60 || (nota !== null && nota >= 1.9)) {
+      rank = 'A';
+      tierClass = 'rank-a';
+      verdict = 'Bom! Ótimo para progredir e upar tranquilamente.';
+    } else if (score >= 45 || (nota !== null && nota >= 1.5)) {
+      rank = 'B';
+      tierClass = 'rank-b';
+      verdict = 'Mediano — serve por agora, mas troque se capturar um melhor.';
+    } else if (score >= 30 || (nota !== null && nota >= 1.15)) {
+      rank = 'C';
+      tierClass = 'rank-c';
+      verdict = 'Fraco — evite gastar pedras ou muito recurso nele.';
+    } else {
+      rank = 'D';
+      tierClass = 'rank-d';
+      verdict = 'Stats muito baixos — substitua assim que pegar outro!';
+    }
+  }
+
+  return {
+    rank,
+    tierClass,
+    score,
+    verdict,
+    ivTotal,
+    ivPct,
+    breakdown,
+    potencia,
+    qualidade,
+    nota,
+  };
+}
+
+/**
+ * Compara um Pokémon do time com o melhor exemplar da mesma espécie guardado no Box.
+ * Retorna mensagem de alerta se houver um exemplar claramente superior no Box.
+ */
+function compareWithBoxBest(teamPk, boxBest) {
+  if (!teamPk || !boxBest || String(teamPk.id) === String(boxBest.id)) return null;
+  const cur = ratePokemonStats(teamPk);
+  const best = ratePokemonStats(boxBest);
+  if (!cur || !best || best.score === null || cur.score === null) return null;
+
+  const notaBetter = best.nota !== null && cur.nota !== null && best.nota > cur.nota + 0.08;
+  const ivBetter = best.ivTotal !== null && cur.ivTotal !== null && best.ivTotal >= cur.ivTotal + 12;
+  const scoreBetter = best.score >= cur.score + 8;
+
+  if (!notaBetter && !ivBetter && !scoreBetter) return null;
+
+  const detail =
+    best.nota !== null
+      ? `N ${best.nota.toFixed(2).replace('.', ',')}`
+      : best.ivTotal !== null
+      ? `IV ${best.ivTotal}/186`
+      : `Score ${best.score}`;
+
+  return {
+    rank: best.rank,
+    level: boxBest.level,
+    detail,
+    text: `💡 Melhor no Box: Rank ${best.rank} (${detail} · Nv ${boxBest.level ?? '?'})`,
+  };
+}
+
+// --- src/modules/center-recovery.js ---
+function shouldRetreatToSaferRoute(wipeTimestamps, nowMs, maxWipes = 2, windowMin = 5) {
+  const cutoff = nowMs - Math.max(1, windowMin) * 60_000;
+  const recent = (wipeTimestamps || []).filter((ts) => ts >= cutoff);
+  return {
+    recentCount: recent.length,
+    retreat: recent.length >= Math.max(1, maxWipes),
+    trimmed: recent,
+  };
+}
+
+/**
+ * Escolhe o slug da hunt para retornar via ponte direta (`hunt.select`), suportando:
+ * - retorno exato para a última hunt (`lastSlug`)
+ * - recuo automático para uma rota mais fraca após wipes repetidos (`retreat: true`)
+ * - fallback para a melhor hunt segura do catálogo se nenhuma anterior for conhecida
+ */
+function selectRecoverySlugFromCatalog(
+  hunts,
+  {
+    trainerLevel = 1,
+    pokeLevel = 1,
+    unlockedSlugs = [],
+    lastSlug = null,
+    lastHunt = null,
+    retreat = false,
+  } = {}
+) {
+  const list = Array.isArray(hunts) ? hunts : [];
+  const safePokeLv = Math.max(1, Number(pokeLevel) || 1);
+  const safeTrainerLv = Math.max(safePokeLv, Number(trainerLevel) || safePokeLv);
+  const unlocked = list
+    .filter((h) => isCatalogHuntUnlocked(h, safeTrainerLv, unlockedSlugs))
+    .sort((a, b) => (Number(b.nivel) || 1) - (Number(a.nivel) || 1));
+
+  const currentObj = lastSlug ? list.find((h) => h.slug === lastSlug) : null;
+
+  if (retreat) {
+    if (unlocked.length === 0) {
+      return lastSlug
+        ? { slug: lastSlug, nome: lastHunt?.targetName || lastSlug, nivel: lastHunt?.targetLevel || safePokeLv }
+        : null;
+    }
+    const prevLv = currentObj?.nivel ?? lastHunt?.targetLevel ?? safePokeLv;
+    const ceiling = Math.max(1, Math.min(safePokeLv, prevLv - 1));
+    const safer = unlocked.filter((h) => h.nivel <= ceiling && h.slug !== lastSlug);
+    if (safer.length > 0) return safer[0];
+    return unlocked[unlocked.length - 1];
+  }
+
+  // Sem recuo: se já temos o slug exato da última hunt, retorna direto para ele!
+  if (lastSlug) {
+    return currentObj || { slug: lastSlug, nome: lastHunt?.targetName || lastSlug, nivel: lastHunt?.targetLevel || safePokeLv };
+  }
+
+  if (unlocked.length === 0) return null;
+
+  // Tenta casar pelo nome da última hunt vista no DOM
+  if (lastHunt?.targetName) {
+    const needle = normalizeText(lastHunt.targetName);
+    const byName = unlocked.filter(
+      (h) =>
+        normalizeText(h.nome).includes(needle) ||
+        (Array.isArray(h.especies) && h.especies.some((e) => normalizeText(e.nome) === needle))
+    );
+    if (byName.length > 0) {
+      return (lastHunt.targetLevel && byName.find((h) => h.nivel === lastHunt.targetLevel)) || byName[0];
+    }
+  }
+
+  // Sem histórico: escolhe a hunt liberada mais alta até o nível do Pokémon ativo
+  const safePool = unlocked.filter((h) => h.nivel <= safePokeLv);
+  return safePool[0] || unlocked[unlocked.length - 1];
+}
+function selectRecoveryCandidate(candidates, { lastHunt, lastMeta, pokeLevel, retreat = false } = {}) {
+  if (!Array.isArray(candidates) || candidates.length === 0) return null;
+  const safePokeLv = Number.isFinite(pokeLevel) ? pokeLevel : 1;
+
+  if (retreat) {
+    const prevLv = lastMeta?.areaLevel ?? lastHunt?.targetLevel ?? safePokeLv;
+    const saferCeiling = Math.max(1, Math.min(safePokeLv, prevLv - 1));
+    const safer = candidates.filter((c) => c.areaLevel <= saferCeiling);
+    if (safer.length > 0) return safer[0];
+    return candidates[candidates.length - 1];
+  }
+
+  if (lastMeta?.signature) {
+    const bySig = candidates.find((c) => c.signature === lastMeta.signature);
+    if (bySig) return bySig;
+  }
+
+  if (lastHunt?.targetName) {
+    const needle = normalizeText(lastHunt.targetName);
+    const byTarget = candidates.filter(
+      (c) =>
+        normalizeText(c.title).includes(needle) ||
+        normalizeText(c.labelText).includes(needle) ||
+        normalizeText(c.regionName).includes(needle)
+    );
+    if (byTarget.length > 0) {
+      return (
+        (lastHunt.targetLevel && byTarget.find((c) => c.areaLevel === lastHunt.targetLevel)) ||
+        byTarget[0]
+      );
+    }
+  }
+
+  if (lastHunt?.targetLevel) {
+    const byLevel = candidates.find((c) => c.areaLevel === lastHunt.targetLevel);
+    if (byLevel) return byLevel;
+  }
+
+  const safeForPoke = candidates.filter((c) => c.areaLevel <= safePokeLv);
+  return safeForPoke[0] || candidates[candidates.length - 1];
+}
+async function healTeamAtCenter(ctx) {
+  const { config, state, dom } = ctx;
+  if (!config.centerRecovery.autoHealClick) return false;
+
+  // 1) Cura primária via Ponte WebSocket da página (`centro.curar` — mesmo comando da Enfermeira do <canvas>)
+  if (state.bridge.socketReady) {
+    // Caso todos tenham morrido mas ainda não esteja marcado noCentro, solicita ida ao Centro primeiro
+    if (!state.bridge.noCentro && dom.isTeamAllDead()) {
+      const lockLeft = Math.max(0, (state.bridge.centroLivreEm || 0) - Date.now());
+      if (lockLeft > 0 && lockLeft < 6000) await dom.sleep(lockLeft + 150);
+      ctx.sendBridgeCmd({ cmd: 'centro.ir' });
+      await dom.waitFor(() => state.bridge.noCentro, 2200, 120, ctx.isAlive);
+    }
+
+    ctx.sendBridgeCmd({ cmd: 'centro.curar' });
+    // Aguarda o servidor devolver o patch com HP restaurado
+    await dom.waitFor(
+      () => !state.bridge.teamAllDead && !dom.isTeamAllDead(),
+      2000,
+      120,
+      ctx.isAlive
+    );
+    await dom.sleep(320);
+    return true;
+  }
+
+  // 2) Fallback por botão DOM caso exista em alguma tela
+  const healBtn =
+    dom.findClickableByText('Curar no Centro') ||
+    dom.findClickableByText('Curar Equipe') ||
+    dom.findClickableByText('Curar');
+  if (healBtn) {
+    healBtn.click();
+    await dom.sleep(450);
+    return true;
+  }
+
+  return false;
+}
+function ensureNativeAutoReturnCheckbox(ctx) {
+  const { config, dom } = ctx;
+  if (!config.centerRecovery.keepNativeAutoReturn) return;
+  const chk = dom.$(SEL.autoVoltarHuntChk);
+  if (chk && chk.checked === false && dom.isInteractable(chk)) {
+    chk.click();
+  }
+}
+async function tickCenterRecovery(ctx, { immediate = false } = {}) {
+  const { config, state, dom } = ctx;
+  if (!immediate && (config.paused || !config.centerRecovery.enabled)) {
+    state.centerDetectedAt = null;
+    return;
+  }
+  if (state.modalLock || dom.isInSpecialArena()) return;
+  // Se a ponte já está executando uma ida agendada ao Centro ("em fila"), deixa a fila concluir sem conflitar
+  if (!immediate && state.bridge?.queue?.active) return;
+
+  const hunt = dom.getCurrentHunt();
+  if (hunt && !immediate) {
+    state.wasInHunt = true;
+    state.centerDetectedAt = null;
+    state.manualCenterHold = false;
+    ctx.rememberLastHunt(hunt, state.lastMarkerMeta);
+    ensureNativeAutoReturnCheckbox(ctx);
+    return;
+  }
+
+  if (state.manualCenterHold && !immediate) return;
+
+  const atCenter = Boolean(state.bridge?.noCentro) || dom.isAtPokemonCenter() || dom.isTeamAllDead();
+  if (!atCenter && !immediate) {
+    state.centerDetectedAt = null;
+    return;
+  }
+
+  // Quando a ponte está conectada, curar e voltar via WebSocket não mexe em modais da tela — nunca bloqueia por modal!
+  if (!immediate && !state.bridge.socketReady && dom.getVisibleModal()) return;
+
+  if (!state.bridge.socketReady) {
+    ctx.sendBridgeCmd({ cmd: 'ping' });
+    if (dom.isTeamAllDead()) {
+      ctx.setNote('⚠️ Dê F5 na página do jogo (1x) para ativar a Enfermeira do Centro!');
+      return;
+    }
+  }
+
+  const now = Date.now();
+  if (!state.centerDetectedAt) {
+    state.centerDetectedAt = now;
+    if (state.wasInHunt) {
+      state.wasInHunt = false;
+      state.stats.wipes++;
+      state.wipeTimestamps.push(now);
+      ctx.pushEvent('warn', '🏥 Time enviado ao Centro Pokémon — preparando cura e retorno...');
+    }
+  }
+
+  const waitMs = immediate ? 0 : Math.max(2, Number(config.centerRecovery.idleWaitSec) || 5) * 1000;
+  const elapsed = now - state.centerDetectedAt;
+  if (elapsed < waitMs) {
+    const leftSec = Math.ceil((waitMs - elapsed) / 1000);
+    ctx.setNote(`🏥 No Centro — curando e voltando em ${leftSec}s...`);
+    return;
+  }
+
+  // Throttle de retentativa automática (3.5s) caso a primeira tentativa ainda esteja em cooldown de combate
+  if (!immediate && now - (state.lastCenterAttemptAt || 0) < 3500) {
+    return;
+  }
+  state.lastCenterAttemptAt = now;
+
+  await ctx.withModalLock(
+    'Curando e voltando à hunt',
+    async () => {
+      // Passo 1: Curar a equipe na Enfermeira!
+      await healTeamAtCenter(ctx);
+      ensureNativeAutoReturnCheckbox(ctx);
+
+      const poke = dom.getActivePokemon();
+      const trainerLv = dom.getTrainerInfo()?.level ?? poke?.level ?? 1;
+
+      const wipeCheck = shouldRetreatToSaferRoute(
+        state.wipeTimestamps,
+        Date.now(),
+        config.centerRecovery.maxWipes,
+        config.centerRecovery.wipeWindowMin
+      );
+      state.wipeTimestamps = wipeCheck.trimmed;
+      const retreat = Boolean(config.centerRecovery.smartFallbackOnWipes && wipeCheck.retreat);
+
+      // Passo 2A: Retorno direto via Ponte (`hunt.select`) — rápido, sem abrir modal e funciona até com aba minimizada!
+      if (state.bridge.socketReady) {
+        const lastSlug =
+          state.bridge.lastActiveHuntSlug ||
+          state.lastHunt?.slug ||
+          state.bridge.huntSlug ||
+          null;
+
+        let chosenCatalogHunt = null;
+        if ((retreat || !lastSlug) && state.bridge.hunts.length > 0 && poke) {
+          const catalog = await loadSpeciesTypeCatalog();
+          const prevObj = lastSlug ? state.bridge.hunts.find((h) => h.slug === lastSlug) : null;
+          const prevLv = prevObj?.nivel ?? state.lastHunt?.targetLevel ?? (poke.level || 1);
+          const safeCeiling = retreat
+            ? Math.max(1, Math.min(trainerLv, poke.level || 1, prevLv - 1))
+            : Math.max(1, Math.min(trainerLv, poke.level || 1));
+          const ranked = rankHuntsForPokemon(state.bridge.hunts, poke, {
+            trainerLevel: trainerLv,
+            unlockedSlugs: state.bridge.huntsLiberadas,
+            maxLevel: safeCeiling,
+            focusMode: retreat ? 'seguro' : config.grind.focusMode,
+            preferTypeAdvantage: config.grind.preferTypeAdvantage,
+            excludeSlug: retreat ? lastSlug : null,
+            byId: catalog.byId,
+            byName: catalog.byName,
+          });
+          if (ranked.length > 0) chosenCatalogHunt = ranked[0];
+        }
+        if (!chosenCatalogHunt) {
+          chosenCatalogHunt = selectRecoverySlugFromCatalog(state.bridge.hunts, {
+            trainerLevel: trainerLv,
+            pokeLevel: poke?.level ?? 1,
+            unlockedSlugs: state.bridge.huntsLiberadas,
+            lastSlug,
+            lastHunt: state.lastHunt,
+            retreat,
+          });
+        }
+
+        if (chosenCatalogHunt?.slug) {
+          const lockLeft = Math.max(0, (state.bridge.centroLivreEm || 0) - Date.now());
+          if (lockLeft > 0 && lockLeft < 8000) await dom.sleep(lockLeft + 200);
+
+          await dom.sleep(350);
+          ctx.sendBridgeCmd({ cmd: 'hunt.select', slug: chosenCatalogHunt.slug });
+
+          let entered = await dom.waitFor(
+            () => !state.bridge.noCentro && Boolean(state.bridge.huntSlug),
+            1600,
+            120,
+            ctx.isAlive
+          );
+
+          // Segunda tentativa rápida caso o servidor ainda estivesse processando a cura
+          if (!entered && state.bridge.noCentro && ctx.isAlive()) {
+            ctx.sendBridgeCmd({ cmd: 'centro.curar' });
+            await dom.sleep(500);
+            ctx.sendBridgeCmd({ cmd: 'hunt.select', slug: chosenCatalogHunt.slug });
+            entered = await dom.waitFor(
+              () => !state.bridge.noCentro && Boolean(state.bridge.huntSlug),
+              1800,
+              120,
+              ctx.isAlive
+            );
+          }
+
+          if (entered) {
+            state.centerDetectedAt = null;
+            state.stats.centerReturns++;
+            if (retreat) {
+              state.wipeTimestamps = [];
+              ctx.pushEvent('info', `🛡️ Equipe curada + Recuo seguro -> ${chosenCatalogHunt.nome} (Nv ${chosenCatalogHunt.nivel})`);
+            } else {
+              ctx.pushEvent('ok', `⚔️ Equipe curada + Retorno à hunt -> ${chosenCatalogHunt.nome}`);
+            }
+            ctx.setNote(`De volta ao combate: ${chosenCatalogHunt.nome}`);
+          } else {
+            ctx.setNote('Aguardando liberação do Centro para reentrar na hunt...');
+          }
+          return;
+        }
+      }
+
+      // Passo 2B: Fallback abrindo o Modal do Mapa via DOM (agora com a equipe já curada!)
+      const modal = await openMapModal(ctx);
+      if (!modal) {
+        ctx.setNote(
+          state.bridge.socketReady
+            ? 'Centro: recarregue (F5) 1x para carregar a lista de rotas.'
+            : '⚠️ Dê F5 na página do jogo 1x para conectar a Enfermeira!'
+        );
+        state.centerDetectedAt = Date.now();
+        return;
+      }
+
+      let candidates = [];
+      try {
+        candidates = await collectMapCandidates(ctx, modal, {
+          poke,
+          maxLevelOverride: retreat
+            ? Math.max(1, poke?.level ?? 1)
+            : Math.max(poke?.level ?? 1, (state.lastHunt?.targetLevel ?? 1) + 5),
+          useTypeAdvantage: retreat && config.grind.preferTypeAdvantage,
+        });
+        if (candidates.length === 0) {
+          candidates = await collectMapCandidates(ctx, modal, {
+            poke,
+            maxLevelOverride: 99999,
+            useTypeAdvantage: false,
+          });
+        }
+      } finally {
+        await dom.closeActiveModal();
+      }
+
+      const chosen = selectRecoveryCandidate(candidates, {
+        lastHunt: state.lastHunt,
+        lastMeta: state.lastMarkerMeta,
+        pokeLevel: poke?.level ?? 1,
+        retreat,
+      });
+
+      if (!chosen) {
+        ctx.setNote('Centro: nenhuma rota liberada encontrada.');
+        state.centerDetectedAt = Date.now();
+        return;
+      }
+
+      const traveled = await travelToCandidate(ctx, chosen);
+      state.centerDetectedAt = null;
+      if (traveled) {
+        state.stats.centerReturns++;
+        if (retreat) state.wipeTimestamps = [];
+        ctx.pushEvent(
+          retreat ? 'info' : 'ok',
+          `${retreat ? '🛡️ Recuo seguro' : '⚔️ Retorno do Centro'} -> ${chosen.regionName} (Nv ${chosen.areaLevel})`
+        );
+        ctx.setNote(`De volta ao combate: ${chosen.regionName} Nv ${chosen.areaLevel}`);
+      } else {
+        ctx.setNote('Tentando reentrar na hunt...');
+      }
+    },
+    { force: immediate }
+  );
+}
+
+// --- src/modules/xp-grind.js ---
+function createSessionRecord(hunt, poke, snap = null, markerMeta = null, now = Date.now()) {
+  return {
+    huntKey: hunt ? hunt.key : 'Centro / Fora',
+    targetName: hunt ? hunt.targetName : 'Nenhum',
+    targetLevel: hunt ? hunt.targetLevel : null,
+    markerMeta,
+    pokemonName: poke ? poke.name : 'Desconhecido',
+    pokemonLevel: poke ? poke.level : null,
+    startedAt: now,
+    startSnap: snap,
+    latestSnap: snap,
+    logKills: 0,
+    logXp: 0,
+    logGold: 0,
+    minHpPct: poke?.hpPercent ?? 100,
+  };
+}
+function computeLiveMetrics(session, now = Date.now()) {
+  if (!session) {
+    return {
+      elapsedSec: 0,
+      kills: 0,
+      killsPerMin: 0,
+      xpPerMin: 0,
+      xpPerHour: 0,
+      goldPerHour: 0,
+      safe: true,
+      source: 'none',
+    };
+  }
+  const elapsedSec = Math.max(1, Math.floor((now - session.startedAt) / 1000));
+  const minutes = elapsedSec / 60;
+
+  const a = session.startSnap;
+  const b = session.latestSnap || a;
+  const usePanel = Boolean(a && b);
+
+  if (usePanel) {
+    const dKills = Math.max(0, b.abates - a.abates);
+    const dXp = Math.max(0, b.xpPokemon - a.xpPokemon);
+    const dGold = Math.max(0, b.gold - a.gold);
+    const dRevives = Math.max(0, b.revivesUsados - a.revivesUsados);
+    const dPotions = Math.max(0, b.pocoesUsadas - a.pocoesUsadas);
+
+    const killsPerMin = +(dKills / minutes).toFixed(2);
+    const xpPerMin = Math.round(dXp / minutes);
+    const xpPerHour = b.xpPokemonH > 0 ? b.xpPokemonH : xpPerMin * 60;
+    const goldPerHour = b.goldH > 0 ? b.goldH : Math.round((dGold / minutes) * 60);
+    const safe = dRevives === 0 && dPotions / minutes <= 2 && session.minHpPct >= 25;
+
+    return {
+      elapsedSec,
+      kills: dKills,
+      killsPerMin,
+      xpPerMin,
+      xpPerHour,
+      goldPerHour,
+      safe,
+      source: 'painel',
+    };
+  }
+
+  const killsPerMin = +(session.logKills / minutes).toFixed(2);
+  const xpPerMin = Math.round(session.logXp / minutes);
+  return {
+    elapsedSec,
+    kills: session.logKills,
+    killsPerMin,
+    xpPerMin,
+    xpPerHour: xpPerMin * 60,
+    goldPerHour: Math.round((session.logGold / minutes) * 60),
+    safe: session.minHpPct >= 30,
+    source: 'log',
+  };
+}
+function scoreHuntMetrics(metrics, focusMode = 'xp') {
+  if (!metrics || metrics.kills <= 0) return 0;
+  const safetyWeight = metrics.safe ? 1 : 0.2;
+  if (focusMode === 'seguro') {
+    return (metrics.killsPerMin * 120 + metrics.xpPerMin * 0.5) * (metrics.safe ? 1.2 : 0.1);
+  }
+  if (focusMode === 'equilibrado') {
+    return (metrics.xpPerMin * 0.7 + (metrics.goldPerHour / 60) * 0.3) * safetyWeight;
+  }
+  return metrics.xpPerMin * safetyWeight;
+}
+function tickTelemetry(ctx) {
+  const { state, dom } = ctx;
+  const hunt = dom.getCurrentHunt();
+  const poke = dom.getActivePokemon();
+  const snap = dom.readSessionPanel();
+
+  if (!state.session) {
+    state.session = createSessionRecord(hunt, poke, snap, state.lastMarkerMeta);
+    return;
+  }
+
+  const currHuntKey = hunt ? hunt.key : 'Centro / Fora';
+  const currPokeName = poke ? poke.name : state.session.pokemonName;
+
+  if (currHuntKey !== state.session.huntKey || (poke && currPokeName !== state.session.pokemonName)) {
+    saveSessionBenchmark(ctx);
+    state.session = createSessionRecord(hunt, poke, snap, state.lastMarkerMeta);
+    return;
+  }
+
+  if (poke) {
+    state.session.pokemonLevel = poke.level;
+    if (poke.hpPercent !== null && poke.hpPercent < state.session.minHpPct) {
+      state.session.minHpPct = poke.hpPercent;
+    }
+  }
+
+  if (snap) {
+    if (!state.session.startSnap || snap.abates < state.session.startSnap.abates) {
+      state.session.startSnap = snap;
+      state.session.startedAt = Date.now();
+    }
+    state.session.latestSnap = snap;
+  }
+}
+function saveSessionBenchmark(ctx) {
+  const { state, storage } = ctx;
+  const s = state.session;
+  if (!s || !s.huntKey || s.huntKey === 'Centro / Fora') return;
+  const m = computeLiveMetrics(s);
+  if (m.elapsedSec < 15 || m.kills < 2) return;
+
+  const history = storage.getJson(STORAGE_KEYS.BENCHMARKS, {});
+  const key = `${s.pokemonName}__${s.huntKey}`;
+  history[key] = {
+    pokemon: s.pokemonName,
+    pokemonLevel: s.pokemonLevel,
+    huntKey: s.huntKey,
+    xpPerHour: m.xpPerHour,
+    killsPerMin: m.killsPerMin,
+    safe: m.safe,
+    updatedAt: Date.now(),
+  };
+  storage.setJson(STORAGE_KEYS.BENCHMARKS, history);
+}
+async function goToRecommendedSlug(ctx, slug, label = '') {
+  const { state } = ctx;
+  if (!slug) return false;
+  if (!state.bridge.socketReady) {
+    ctx.setNote('⚠️ Dê F5 no jogo (1x) para trocar de rota pelo painel.');
+    return false;
+  }
+  state.manualCenterHold = false;
+  ctx.sendBridgeCmd({ cmd: 'huntSwitch.queue', slug });
+  ctx.setNote(`⏳ Agendando ida para ${label || slug}...`);
+  return true;
+}
+async function goQuickBestXpHunt(ctx) {
+  const { config, state, dom } = ctx;
+  return ctx.withModalLock(
+    'Buscando Hunt XP',
+    async () => {
+      // Se estiver no Centro com time desmaiado, cura antes de tentar viajar!
+      if (dom.isAtPokemonCenter() || dom.isTeamAllDead()) {
+        await healTeamAtCenter(ctx);
+      }
+
+      const poke = dom.getActivePokemon();
+      if (!poke) {
+        ctx.setNote('Nenhum Pokémon ativo detectado.');
+        return false;
+      }
+
+      const margin = config.grind.focusMode === 'seguro' ? 0 : config.grind.maxLevelAbovePoke;
+      const trainerLv = dom.getTrainerInfo()?.level ?? poke.level;
+      const maxLv = Math.max(1, Math.min(trainerLv, poke.level + margin));
+
+      // 1) Motor Elemental via Catálogo do jogo (instantâneo, usa multiplicador real 5.5x / 2.5x / 1x / 0.333x!)
+      if (state.bridge.socketReady && state.bridge.hunts.length > 0) {
+        const catalog = await loadSpeciesTypeCatalog();
+        const ranked = rankHuntsForPokemon(state.bridge.hunts, poke, {
+          trainerLevel: trainerLv,
+          unlockedSlugs: state.bridge.huntsLiberadas,
+          maxLevel: maxLv,
+          focusMode: config.grind.focusMode,
+          preferTypeAdvantage: config.grind.preferTypeAdvantage,
+          byId: catalog.byId,
+          byName: catalog.byName,
+        });
+        const best = ranked[0];
+        if (best) {
+          const lockLeft = Math.max(0, (state.bridge.centroLivreEm || 0) - Date.now());
+          if (lockLeft > 0 && lockLeft < 8000) {
+            ctx.setNote(`Aguardando sair de combate (${(lockLeft / 1000).toFixed(1)}s)...`);
+            await dom.sleep(lockLeft + 200);
+          }
+          ctx.sendBridgeCmd({ cmd: 'hunt.select', slug: best.slug });
+          const entered = await dom.waitFor(
+            () => state.bridge.huntSlug === best.slug && !state.bridge.noCentro,
+            2600,
+            120,
+            ctx.isAlive
+          );
+          if (entered) {
+            state.lastAdvancePokeLevel = poke.level;
+            ctx.pushEvent('ok', `🚀 Melhor rota (${best.offMult}× dano): ${best.nome} (Nv ${best.nivel})`);
+            ctx.setNote(`Farmando em ${best.nome} Nv ${best.nivel} (${best.offMult}× dano)`);
+            return true;
+          }
+        }
+      }
+
+      // 2) Fallback via Modal do Mapa (DOM) caso o catálogo da ponte ainda não esteja carregado
+      const modal = await openMapModal(ctx);
+      if (modal) {
+        let candidates = [];
+        try {
+          if (config.grind.preferTypeAdvantage && poke.types.length > 0) {
+            candidates = await collectMapCandidates(ctx, modal, {
+              poke,
+              maxLevelOverride: maxLv,
+              useTypeAdvantage: true,
+            });
+          }
+          if (candidates.length === 0) {
+            candidates = await collectMapCandidates(ctx, modal, {
+              poke,
+              maxLevelOverride: maxLv,
+              useTypeAdvantage: false,
+            });
+          }
+        } finally {
+          await dom.closeActiveModal();
+        }
+
+        if (candidates.length > 0) {
+          const best = candidates[0];
+          ctx.setNote(`Indo para ${best.regionName} (Nv ${best.areaLevel})...`);
+          const ok = await travelToCandidate(ctx, best);
+          if (ok) {
+            state.lastAdvancePokeLevel = poke.level;
+            state.session = createSessionRecord(dom.getCurrentHunt(), dom.getActivePokemon(), dom.readSessionPanel(), best);
+            ctx.pushEvent('ok', `🚀 Melhor rota selecionada: ${best.regionName} (Nv ${best.areaLevel})`);
+            ctx.setNote(`Farmando em ${best.regionName} Nv ${best.areaLevel}`);
+            return true;
+          }
+        }
+      }
+
+      ctx.setNote('Nenhuma rota compatível encontrada (ou em combate).');
+      return false;
+    },
+    { force: true }
+  );
+}
+async function benchmarkBestXpHunt(ctx) {
+  const { config, state, dom } = ctx;
+  return ctx.withModalLock(
+    'Testando Melhores Hunts',
+    async () => {
+      if (dom.isAtPokemonCenter() || dom.isTeamAllDead()) {
+        await healTeamAtCenter(ctx);
+      }
+
+      const poke = dom.getActivePokemon();
+      if (!poke) return null;
+
+      const modal = await openMapModal(ctx);
+      if (!modal) return null;
+
+      let candidates = [];
+      try {
+        if (config.grind.preferTypeAdvantage && poke.types.length > 0) {
+          candidates = await collectMapCandidates(ctx, modal, { poke, useTypeAdvantage: true });
+        }
+        if (candidates.length < 2) {
+          const broad = await collectMapCandidates(ctx, modal, { poke, useTypeAdvantage: false });
+          for (const c of broad) {
+            if (!candidates.some((x) => x.signature === c.signature)) candidates.push(c);
+          }
+        }
+      } finally {
+        await dom.closeActiveModal();
+      }
+
+      const toTest = candidates.slice(0, 3);
+      if (toTest.length === 0) {
+        ctx.setNote('Sem rotas candidatas para testar.');
+        return null;
+      }
+
+      const results = [];
+      const secPerArea = Math.max(12, Math.min(60, Number(config.grind.benchmarkSec) || 22));
+
+      for (let i = 0; i < toTest.length; i++) {
+        if (!ctx.isAlive() || (config.capture.shinyGuard && state.shinyOnScreen)) break;
+        const cand = toTest[i];
+        ctx.setNote(`Medindo ${i + 1}/${toTest.length}: ${cand.regionName} Nv${cand.areaLevel}...`);
+
+        const ok = await travelToCandidate(ctx, cand);
+        if (!ok) continue;
+
+        state.session = createSessionRecord(dom.getCurrentHunt(), dom.getActivePokemon(), dom.readSessionPanel(), cand);
+        let aborted = false;
+        const endAt = Date.now() + secPerArea * 1000;
+
+        while (Date.now() < endAt && ctx.isAlive()) {
+          await dom.sleep(1000);
+          if (config.capture.shinyGuard && state.shinyOnScreen) return null;
+          tickTelemetry(ctx);
+          ctx.renderHud();
+          const livePoke = dom.getActivePokemon();
+          if (livePoke?.hpPercent !== null && livePoke.hpPercent < 25) {
+            aborted = true;
+            break;
+          }
+        }
+
+        const metrics = computeLiveMetrics(state.session);
+        const safe = !aborted && metrics.safe && metrics.kills > 0;
+        const score = Math.round(scoreHuntMetrics({ ...metrics, safe }, config.grind.focusMode));
+        results.push({ cand, metrics, safe, score });
+      }
+
+      if (results.length === 0) return null;
+      results.sort((a, b) => b.score - a.score);
+      const safeOnes = results.filter((r) => r.safe);
+      const winner = (safeOnes.length > 0 ? safeOnes : results)[0];
+
+      await travelToCandidate(ctx, winner.cand);
+      state.lastAdvancePokeLevel = dom.getActivePokemon()?.level ?? poke.level;
+      state.session = createSessionRecord(dom.getCurrentHunt(), dom.getActivePokemon(), dom.readSessionPanel(), winner.cand);
+      ctx.pushEvent(
+        'ok',
+        `🏆 Campeã (${config.grind.focusMode}): ${winner.cand.regionName} Nv${winner.cand.areaLevel} (${winner.metrics.xpPerMin} XP/min)`
+      );
+      ctx.setNote(`Melhor Hunt: ${winner.cand.regionName} Nv${winner.cand.areaLevel}`);
+      return winner;
+    },
+    { force: true }
+  );
+}
+async function tickAutoAdvanceHunt(ctx) {
+  const { config, state, dom } = ctx;
+  if (config.paused || !config.grind.autoAdvanceOnLevel) return;
+  if (state.modalLock || dom.isInSpecialArena() || dom.getVisibleModal() || state.shinyOnScreen) return;
+  if (!dom.getCurrentHunt()) return;
+
+  const poke = dom.getActivePokemon();
+  if (!poke?.level) return;
+
+  if (state.lastAdvancePokeLevel === null) {
+    state.lastAdvancePokeLevel = poke.level;
+    return;
+  }
+
+  const step = Math.max(1, Number(config.grind.levelStep) || 5);
+  if (poke.level >= state.lastAdvancePokeLevel + step && Date.now() - (state.lastAutoAdvanceAt || 0) >= 120_000) {
+    state.lastAutoAdvanceAt = Date.now();
+    state.lastAdvancePokeLevel = poke.level;
+    ctx.pushEvent('info', `📈 ${poke.name} subiu +${step} níveis — avançando rota...`);
+    await goQuickBestXpHunt(ctx);
+  }
+}
+
+// --- src/modules/target-capture.js ---
+const BALL_KEY_TO_IDX = { poke: 0, great: 1, super: 2, ultra: 3, beast: 4 };
+function isShinyCaidoButton(btn) {
+  if (!btn) return false;
+  const cls = (btn.className || '').toLowerCase();
+  const txt = btn.textContent || '';
+  return (
+    cls.includes('shiny') ||
+    btn.dataset?.shiny === '1' ||
+    btn.dataset?.shiny === 'true' ||
+    txt.includes('✨') ||
+    normalizeText(txt).includes('shiny')
+  );
+}
+function getCaidoSpeciesName(btn) {
+  if (!btn) return '';
+  const whoEl = btn.querySelector?.(SEL.caidoWho);
+  const raw = whoEl ? whoEl.textContent : btn.textContent;
+  return extractSpeciesFromCaidoText(raw);
+}
+function resolveBallOrder(captureCfg, { isShiny = false, targetLv = 1 } = {}) {
+  if (isShiny) {
+    const base = [4, 3, 2, 1, 0];
+    const pref = BALL_KEY_TO_IDX[captureCfg.shinyBall];
+    return pref !== undefined ? [pref, ...base.filter((i) => i !== pref)] : base;
+  }
+  const pref = BALL_KEY_TO_IDX[captureCfg.ballPref];
+  if (pref !== undefined) {
+    const base = [0, 1, 2, 3, 4];
+    return [pref, ...base.filter((i) => i !== pref)];
+  }
+  return targetLv >= 25 ? [3, 2, 1, 0] : [0, 1, 2, 3];
+}
+function shouldThrowAtCaido(captureCfg, { isShiny, speciesName }) {
+  if (isShiny && captureCfg.shinyGuard) return true;
+  if (!captureCfg.autoCatchEnabled && !captureCfg.targetModeEnabled) return false;
+
+  const targets = parseTargetSpeciesList(captureCfg.targetSpecies);
+  if (captureCfg.targetModeEnabled && targets.length > 0) {
+    const isTarget = matchesTargetSpecies(speciesName, targets);
+    if (isTarget) return true;
+    if (captureCfg.targetOnlyCatch) return false;
+  }
+
+  return Boolean(captureCfg.autoCatchEnabled);
+}
+
+function selectBestBallInDom(ctx, targetBtn) {
+  const { config, dom } = ctx;
+  const isShiny = isShinyCaidoButton(targetBtn);
+  const targetLv = parseLevel(targetBtn?.textContent) ?? dom.getCurrentHunt()?.targetLevel ?? 1;
+  const order = resolveBallOrder(config.capture, { isShiny, targetLv });
+
+  const inv = dom.getBallInventory();
+  let chosenIdx = -1;
+
+  if (inv.chips && inv.chips.length > 0 && inv.counts) {
+    const currentIdx = inv.chips.findIndex((c) => c.classList.contains('on'));
+    for (const idx of order) {
+      if (inv.chips[idx] && inv.counts[idx] > 0) {
+        chosenIdx = idx;
+        break;
+      }
+    }
+    if (chosenIdx !== -1 && chosenIdx !== currentIdx && dom.isInteractable(inv.chips[chosenIdx])) {
+      inv.chips[chosenIdx].click();
+    }
+  }
+
+  const host = dom.$(SEL.caidosBallsHost);
+  if (host) {
+    const btns = dom.$$(SEL.caidosBallBtn, host);
+    const byIdx = new Map();
+    btns.forEach((btn, pos) => {
+      const title = normalizeText(btn.getAttribute('title') || '');
+      const img = normalizeText(dom.$('img', btn)?.getAttribute('src') || '');
+      const m = BALL_MATCHERS.find((x) => title.includes(x.token) || img.includes(x.img));
+      byIdx.set(m ? m.idx : pos, btn);
+    });
+    let btnToPick = chosenIdx !== -1 ? byIdx.get(chosenIdx) : null;
+    if (!btnToPick) {
+      for (const idx of order) {
+        if (byIdx.has(idx)) {
+          btnToPick = byIdx.get(idx);
+          break;
+        }
+      }
+    }
+    if (btnToPick && !btnToPick.classList.contains('on') && dom.isInteractable(btnToPick)) {
+      btnToPick.click();
+    }
+  }
+}
+async function handleTargetCaptured(ctx, speciesName) {
+  const { config, state, dom } = ctx;
+  if (!config.capture.targetModeEnabled) return false;
+  const targets = parseTargetSpeciesList(config.capture.targetSpecies);
+  if (targets.length === 0) return false;
+  if (!matchesTargetSpecies(speciesName, targets)) return false;
+
+  // Deduplicação de 1.5s caso o evento chegue tanto pela ponte quanto pelo #hud-log
+  const now = Date.now();
+  if (
+    state.lastTargetCaptureTs &&
+    now - state.lastTargetCaptureTs < 1500 &&
+    normalizeText(state.lastTargetCaptureName) === normalizeText(speciesName)
+  ) {
+    return false;
+  }
+  state.lastTargetCaptureTs = now;
+  state.lastTargetCaptureName = speciesName;
+
+  config.capture.targetCapturedCount = (Number(config.capture.targetCapturedCount) || 0) + 1;
+  const goal = Math.max(1, Number(config.capture.targetGoalCount) || 1);
+  ctx.saveConfig();
+
+  ctx.pushEvent('ok', `🎯 Alvo capturado: ${speciesName} (${config.capture.targetCapturedCount}/${goal})!`);
+
+  if (config.capture.targetCapturedCount < goal) {
+    ctx.setNote(`Alvo ${speciesName}: ${config.capture.targetCapturedCount}/${goal} capturado(s)`);
+    dom.playTone(988, 0.14);
+    return false;
+  }
+
+  void dom.playChime([784, 988, 1175, 1568]);
+  const action = config.capture.targetOnComplete || 'stop_capture';
+  config.capture.targetModeEnabled = false;
+
+  if (action === 'pause_all') {
+    config.paused = true;
+    ctx.saveConfig();
+    ctx.pushEvent('ok', `🏁 Meta concluída (${speciesName})! Extensão pausada.`);
+    ctx.setNote(`🎯 ${speciesName} capturado! Automação pausada.`);
+  } else if (action === 'go_center') {
+    config.capture.autoCatchEnabled = false;
+    state.manualCenterHold = true;
+    ctx.saveConfig();
+    ctx.pushEvent('ok', `🏁 Meta concluída (${speciesName})! Na fila para ir ao Centro assim que sair de combate...`);
+    ctx.setNote(`🎯 ${speciesName} capturado! Aguardando sair de combate p/ Centro...`);
+    if (state.bridge?.socketReady) {
+      ctx.sendBridgeCmd({ cmd: 'goCenter.queue' });
+    } else {
+      setTimeout(() => {
+        const centerBtn =
+          dom.findClickableByText('Centro Médico') ||
+          dom.findClickableByText('Ir ao Centro') ||
+          dom.findClickableByText('Centro');
+        if (centerBtn && dom.isInteractable(centerBtn)) centerBtn.click();
+      }, 3300);
+    }
+  } else {
+    config.capture.autoCatchEnabled = false;
+    ctx.saveConfig();
+    ctx.pushEvent('ok', `🏁 Meta concluída (${speciesName})! Captura desligada, seguindo no XP.`);
+    ctx.setNote(`🎯 ${speciesName} capturado! Seguindo apenas no XP.`);
+  }
+
+  ctx.renderHud();
+  return true;
+}
+function processCaidosContainer(ctx, container) {
+  const { config, state, dom } = ctx;
+  if (!ctx.isAlive() || config.paused || !container) return;
+
+  const allBtns = dom.$$(SEL.caidoBtn, container).filter(dom.isInteractable);
+  const shinyBtns = allBtns.filter(isShinyCaidoButton);
+
+  if (shinyBtns.length > 0) {
+    state.shinyOnScreen = true;
+    for (const b of shinyBtns) {
+      const slotKey = b.dataset?.slot || b.textContent;
+      if (!state.notifiedShinies.has(slotKey)) {
+        state.notifiedShinies.add(slotKey);
+        state.stats.shiniesSeen++;
+        if (config.capture.shinySound) dom.playTone(1245, 0.25);
+        const who = getCaidoSpeciesName(b) || 'Pokémon';
+        ctx.pushEvent('shiny', `✨ SHINY EM CAMPO: ${who}!`);
+        ctx.setNote(`✨ SHINY DETECTADO: ${who}!`);
+      }
+    }
+  } else {
+    state.shinyOnScreen = false;
+  }
+
+  const eligible = allBtns.filter((btn) =>
+    shouldThrowAtCaido(config.capture, {
+      isShiny: isShinyCaidoButton(btn),
+      speciesName: getCaidoSpeciesName(btn),
+    })
+  );
+
+  if (eligible.length === 0 || state.throwPending) return;
+  if (dom.getVisibleModal() && !(config.capture.shinyGuard && shinyBtns.length > 0)) return;
+
+  const inv = dom.getBallInventory();
+  if (inv.total !== null && inv.total <= 0) {
+    ctx.setNote('Sem Pokébolas no estoque!');
+    return;
+  }
+
+  const now = Date.now();
+  const shiniesFirst = eligible.filter(isShinyCaidoButton);
+  const normals = eligible.filter((b) => !isShinyCaidoButton(b));
+  const orderedNormals = config.capture.prioritizeExpiring
+    ? [
+        ...normals.filter((b) => b.classList?.contains('acabando')),
+        ...normals.filter((b) => !b.classList?.contains('acabando')),
+      ]
+    : normals;
+  const ordered = [...shiniesFirst, ...orderedNormals];
+
+  const nextBtn = ordered.find((btn) => {
+    const lastTry = parseInt(btn.dataset?.pihTriedAt || '0', 10) || 0;
+    const retryMs = isShinyCaidoButton(btn) ? 1350 : 4200;
+    return now - lastTry >= retryMs;
+  });
+
+  if (!nextBtn) return;
+
+  const waitMs = Math.max(0, 1150 - (now - (state.lastThrowAt || 0))) + dom.randomDelay(70, 160);
+  state.throwPending = true;
+
+  state.throwTimer = setTimeout(() => {
+    state.throwTimer = null;
+    state.throwPending = false;
+    if (!ctx.isAlive() || config.paused) return;
+    if (!dom.isInteractable(nextBtn)) return;
+
+    selectBestBallInDom(ctx, nextBtn);
+    const species = getCaidoSpeciesName(nextBtn);
+    if (nextBtn.dataset) nextBtn.dataset.pihTriedAt = String(Date.now());
+    state.lastThrowAt = Date.now();
+    state.lastThrownSpecies = species;
+    state.lastThrownAt = Date.now();
+
+    nextBtn.click();
+    state.stats.ballsThrown++;
+
+    if (state.observedCaidosNode) {
+      processCaidosContainer(ctx, state.observedCaidosNode);
+    }
+  }, waitMs);
+}
+function onCombatLogMutation(ctx, node) {
+  const { state } = ctx;
+  if (!ctx.isAlive() || !node || node.nodeType !== 1) return;
+  const parsed = parseCombatLogEntry(node.textContent || '');
+  if (!parsed) return;
+
+  if (parsed.kind === 'kill') {
+    if (state.session) {
+      state.session.logKills++;
+      state.session.logXp += parsed.xp;
+      state.session.logGold += parsed.gold;
+    }
+  } else if (parsed.kind === 'capture') {
+    state.stats.captures++;
+    state.lastLogCaptureAt = Date.now();
+    const capturedSpecies = parsed.species || state.lastThrownSpecies || '';
+    if (parsed.isShiny) {
+      ctx.pushEvent('shiny', `✨ SHINY CAPTURADO: ${capturedSpecies || 'Pokémon'}!`);
+    }
+    if (capturedSpecies) {
+      void handleTargetCaptured(ctx, capturedSpecies);
+    }
+  }
+}
+function ensureCaptureObservers(ctx) {
+  const { config, state, dom } = ctx;
+  if (!ctx.isAlive()) return;
+
+  const caidosNode = dom.$(SEL.caidosList);
+  if (caidosNode !== state.observedCaidosNode) {
+    state.caidosObserver?.disconnect();
+    state.caidosObserver = null;
+    state.observedCaidosNode = null;
+    if (caidosNode && typeof MutationObserver === 'function') {
+      state.observedCaidosNode = caidosNode;
+      state.caidosObserver = new MutationObserver(() => processCaidosContainer(ctx, caidosNode));
+      state.caidosObserver.observe(caidosNode, { childList: true, subtree: false });
+    }
+  }
+  if (state.observedCaidosNode && !config.paused) {
+    processCaidosContainer(ctx, state.observedCaidosNode);
+  }
+
+  const logNode = dom.$(SEL.hudLog);
+  if (logNode !== state.observedLogNode) {
+    state.logObserver?.disconnect();
+    state.logObserver = null;
+    state.observedLogNode = null;
+    if (logNode && typeof MutationObserver === 'function') {
+      state.observedLogNode = logNode;
+      state.logObserver = new MutationObserver((mutations) => {
+        for (const m of mutations) {
+          for (const added of m.addedNodes) onCombatLogMutation(ctx, added);
+        }
+      });
+      state.logObserver.observe(logNode, { childList: true });
+    }
+  }
+
+  const snap = dom.readSessionPanel();
+  if (snap) {
+    if (state.lastPanelCaptures !== null && snap.capturas > state.lastPanelCaptures) {
+      const delta = snap.capturas - state.lastPanelCaptures;
+      const recentHandled =
+        Date.now() - (state.lastLogCaptureAt || 0) < 2500 ||
+        Date.now() - (state.lastBridgeCaptureAt || 0) < 2500;
+      if (!recentHandled) {
+        state.stats.captures += delta;
+        if (
+          config.capture.targetModeEnabled &&
+          state.lastThrownSpecies &&
+          Date.now() - (state.lastThrownAt || 0) < 7000
+        ) {
+          void handleTargetCaptured(ctx, state.lastThrownSpecies);
+        }
+      }
+    }
+    state.lastPanelCaptures = snap.capturas;
+  }
+}
+
+// --- src/modules/team-trainer.js ---
+/**
+ * Escolhe qual Pokémon da equipe deve entrar em campo de acordo com o modo configurado:
+ * - 'equilibrar': treina o Pokémon elegível de menor nível, mas resgata (troca pro mais forte) se o HP cair abaixo de rescueHpPct.
+ * - 'sazonal': troca para o mais forte que possua o Tipo do Dia Sazonal.
+ * - 'meta_nivel': treina o Pokémon ativo até atingir targetLevelCap, depois passa pro próximo abaixo da meta.
+ */
+function chooseNextTeamPokemon(team, active, teamCfg, { trainerLevel = null, huntLevel = 1, dayType = null } = {}) {
+  if (!Array.isArray(team) || team.length < 2 || !active) return null;
+  const mode = teamCfg?.rotationMode || 'off';
+  if (mode === 'off') return null;
+
+  const eligible = team.filter((p) => {
+    if (p.hpPercent <= 0) return false;
+    if (trainerLevel !== null && p.level > trainerLevel + 5) return false;
+    return true;
+  });
+  if (eligible.length < 2) return null;
+
+  const strongest = [...eligible].sort((a, b) => b.level - a.level || (b.power ?? 0) - (a.power ?? 0))[0];
+  const activeRow = team.find((p) => p.isActive) || null;
+
+  // Resgate automático de HP baixo em qualquer modo de treino!
+  const rescueHp = Number(teamCfg.rescueHpPct) || 45;
+  if (
+    active.hpPercent !== null &&
+    active.hpPercent < rescueHp &&
+    strongest &&
+    !strongest.isActive &&
+    strongest.hpPercent >= 60
+  ) {
+    return { target: strongest, reason: `🛡️ Resgate: ${strongest.name} (${active.name} com ${active.hpPercent}% HP)` };
+  }
+
+  if (mode === 'sazonal') {
+    if (!dayType || active.types?.includes(dayType)) return null;
+    const matching = eligible
+      .filter((p) => !p.isActive && p.types?.includes(dayType) && p.hpPercent >= (teamCfg.minTrainHpPct || 75))
+      .sort((a, b) => b.level - a.level || (b.power ?? 0) - (a.power ?? 0));
+    if (matching.length > 0) {
+      return { target: matching[0], reason: `🌤️ Bônus do Dia (${dayType}): ${matching[0].name}` };
+    }
+    return null;
+  }
+
+  if (mode === 'meta_nivel') {
+    const cap = Math.max(2, Number(teamCfg.targetLevelCap) || 25);
+    if ((active.level ?? 1) < cap && (active.hpPercent === null || active.hpPercent >= rescueHp)) {
+      return null; // Ainda treinando rumo à meta
+    }
+    const belowCap = eligible
+      .filter((p) => !p.isActive && p.level < cap && p.hpPercent >= (teamCfg.minTrainHpPct || 75))
+      .sort((a, b) => b.level - a.level); // pega o mais próximo de fechar a meta primeiro
+    if (belowCap.length > 0) {
+      return {
+        target: belowCap[0],
+        reason: `🎯 Meta Nv ${cap}: trocando para ${belowCap[0].name} (Nv ${belowCap[0].level})`,
+      };
+    }
+    return null;
+  }
+
+  if (mode === 'equilibrar') {
+    const minSafeLv = Math.max(1, (huntLevel || 1) - 2);
+    const candidates = eligible
+      .filter((p) => p.level >= minSafeLv && p.hpPercent >= (teamCfg.minTrainHpPct || 75))
+      .sort((a, b) => a.level - b.level || (a.power ?? 0) - (b.power ?? 0));
+
+    if (candidates.length > 0 && !candidates[0].isActive && candidates[0].level + 1 < (active.level ?? 1)) {
+      return {
+        target: candidates[0],
+        reason: `⚖️ Equilibrar equipe: treinando ${candidates[0].name} (Nv ${candidates[0].level})`,
+      };
+    }
+    // Se o ativo está preso num nível onde ninguém mais aguenta e há alguém muito mais forte caso ativo esteja ferido
+    if (activeRow && active.level < minSafeLv && strongest && !strongest.isActive) {
+      return { target: strongest, reason: `🛡️ Rota forte: colocando ${strongest.name} (Nv ${strongest.level})` };
+    }
+  }
+
+  return null;
+}
+function evaluateEvolutionDialogRows(rows) {
+  if (!Array.isArray(rows) || rows.length === 0) {
+    return { ok: false, reason: 'requisitos não visíveis' };
+  }
+  if (rows.some((r) => /shiny/i.test(normalizeText(r.text)))) {
+    return { ok: false, reason: 'usa Shiny Stone (protegido)' };
+  }
+  const missing = rows.filter((r) => !r.ok);
+  if (missing.length > 0) {
+    return { ok: false, reason: `falta ${missing.map((m) => m.text).join(', ')}` };
+  }
+  return { ok: true, reason: '' };
+}
+function tickTeamRotation(ctx) {
+  const { config, state, dom } = ctx;
+  if (config.paused || config.team.rotationMode === 'off') return;
+  if (state.modalLock || dom.isInSpecialArena()) return;
+
+  const now = Date.now();
+  if (now - (state.lastTeamSwapAt || 0) < 9000) return;
+
+  const active = dom.getActivePokemon();
+  const team = dom.getTeamPokemons();
+  const hunt = dom.getCurrentHunt();
+  const trainerLv = dom.getTrainerInfo()?.level ?? null;
+  const dayType = dom.getSeasonalDayType();
+
+  const decision = chooseNextTeamPokemon(team, active, config.team, {
+    trainerLevel: trainerLv,
+    huntLevel: hunt?.targetLevel ?? 1,
+    dayType,
+  });
+
+  if (!decision?.target) return;
+
+  const clickEl = dom.$(SEL.teamRowInfo, decision.target.el) || decision.target.el;
+  if (!dom.isVisible(clickEl)) return;
+
+  clickEl.click();
+  state.lastTeamSwapAt = now;
+  state.stats.teamSwaps++;
+  ctx.pushEvent('info', decision.reason);
+  ctx.setNote(decision.reason);
+}
+async function tickAutoEvolve(ctx) {
+  const { config, state, dom } = ctx;
+  if (config.paused || !config.team.autoEvolve) return;
+  if (state.modalLock || dom.getVisibleModal() || dom.isInSpecialArena() || state.shinyOnScreen) return;
+  if (Date.now() < (state.nextEvolveCheckAt || 0)) return;
+
+  const evolveBtn = dom.$(SEL.btnEvoluir);
+  if (!evolveBtn || !dom.isInteractable(evolveBtn)) return;
+
+  const active = dom.getActivePokemon();
+  if (!active || normalizeText(active.name) === 'eevee') {
+    state.nextEvolveCheckAt = Date.now() + 300_000;
+    return;
+  }
+
+  await ctx.withModalLock('Verificando evolução', async () => {
+    state.nextEvolveCheckAt = Date.now() + 300_000;
+    evolveBtn.click();
+
+    const confirmBtn = await dom.waitFor(
+      () => {
+        const b = dom.$(SEL.confirmarSim);
+        return b && dom.isInteractable(b) ? b : null;
+      },
+      2400,
+      90,
+      ctx.isAlive
+    );
+
+    if (!confirmBtn) {
+      if (dom.getVisibleModal()) await dom.closeActiveModal();
+      return;
+    }
+
+    const dialog = confirmBtn.closest('.modal-caixa') || dom.getVisibleModal();
+    const rows = dialog
+      ? dom.$$(SEL.dlgReq, dialog).map((r) => ({
+          ok: !r.classList.contains('falta'),
+          text: (r.textContent || '').replace(/\s+/g, ' ').trim(),
+        }))
+      : [];
+
+    const verdict = evaluateEvolutionDialogRows(rows);
+    if (!verdict.ok) {
+      const cancelBtn = dom.$(SEL.confirmarNao);
+      if (cancelBtn && dom.isInteractable(cancelBtn)) cancelBtn.click();
+      await dom.sleep(220);
+      if (dom.getVisibleModal()) await dom.closeActiveModal();
+      return;
+    }
+
+    confirmBtn.click();
+    await dom.sleep(360);
+    state.nextEvolveCheckAt = Date.now() + 20_000;
+    state.stats.evolutions++;
+    ctx.pushEvent('ok', `✨ ${active.name} evoluiu com sucesso!`);
+    ctx.setNote(`${active.name} evoluído!`);
+  });
+}
+
+// --- src/modules/extras-qol.js ---
+function applyEcoMode(doc, enabled) {
+  const existing = doc.getElementById(ECO_STYLE_ID);
+  if (!enabled) {
+    existing?.remove();
+    return;
+  }
+  if (existing) return;
+  const style = doc.createElement('style');
+  style.id = ECO_STYLE_ID;
+  style.textContent = `
+    body *:not(#pih-companion-root),
+    body *:not(#pih-companion-root)::before,
+    body *:not(#pih-companion-root)::after {
+      animation-duration: 0.001ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.001ms !important;
+    }
+  `;
+  (doc.head || doc.documentElement).appendChild(style);
+}
+async function tickDailyPass(ctx, force = false) {
+  const { config, state, dom, storage } = ctx;
+  if (!force && (config.paused || !config.extras.autoDailyPass)) return;
+  if (state.modalLock || dom.isInSpecialArena() || state.shinyOnScreen) return;
+
+  const trainerLv = dom.getTrainerInfo()?.level;
+  if (!force && trainerLv !== null && trainerLv < 10) return;
+
+  const nextMs = parseInt(storage.getRaw(STORAGE_KEYS.PASS_NEXT) || '0', 10);
+  if (!force && nextMs > Date.now()) return;
+
+  await ctx.withModalLock('Passe Diário', async () => {
+    if (dom.getVisibleModal()) await dom.closeActiveModal();
+    const passBtn = dom.findMenuButtonByImg('passe-') || dom.findClickableByText('Passe');
+    if (!passBtn) {
+      storage.setRaw(STORAGE_KEYS.PASS_NEXT, String(Date.now() + 1800_000));
+      return;
+    }
+    passBtn.click();
+    try {
+      const claimBtn = await dom.waitFor(() => dom.$(SEL.passClaimBtn), 3200, 90, ctx.isAlive);
+      if (!claimBtn) return;
+      await dom.sleep(260);
+      if (!claimBtn.disabled && dom.isInteractable(claimBtn)) {
+        claimBtn.click();
+        ctx.pushEvent('ok', '🎁 Passe Diário resgatado!');
+        ctx.setNote('Passe Diário resgatado!');
+        await dom.sleep(500);
+      }
+      const upd = dom.$(SEL.passClaimBtn);
+      const nextTs = parseInt(upd?.querySelector(SEL.passClock)?.getAttribute('data-ps-relogio') || '0', 10);
+      storage.setRaw(
+        STORAGE_KEYS.PASS_NEXT,
+        String(nextTs > Date.now() ? nextTs + 5000 : Date.now() + 3600_000)
+      );
+    } finally {
+      await dom.closeActiveModal();
+    }
+  }, { force });
+}
+async function tickFreePrey(ctx, force = false) {
+  const { config, state, dom, storage } = ctx;
+  if (!force && (config.paused || !config.extras.autoFreePrey)) return;
+  if (state.modalLock || dom.isInSpecialArena() || state.shinyOnScreen) return;
+
+  const now = Date.now();
+  if (!force && now - (state.lastPreyCheckAt || 0) < 300_000) return;
+  state.lastPreyCheckAt = now;
+
+  const savedDay = storage.getRaw(STORAGE_KEYS.PREY_DAY) || '';
+  const todayIso = new Date().toISOString().slice(0, 10);
+  if (!force && savedDay === todayIso) return;
+
+  await ctx.withModalLock('Prey Diária', async () => {
+    if (dom.getVisibleModal()) await dom.closeActiveModal();
+    const bagBtn = dom.findMenuButtonByImg('menu-mochila') || dom.findClickableByText('Mochila');
+    if (!bagBtn) return;
+    bagBtn.click();
+
+    try {
+      const modal = await dom.waitFor(() => dom.getVisibleModal(), 3000, 90, ctx.isAlive);
+      if (!modal) return;
+      await dom.sleep(240);
+
+      const preyTab = dom.findClickableByText('Prey', modal) || dom.$('[data-bolso="prey"]', modal);
+      if (preyTab) {
+        preyTab.click();
+        await dom.sleep(260);
+      }
+
+      const root = await dom.waitFor(() => dom.$(SEL.preyRoot), 2200, 90, ctx.isAlive);
+      if (!root) return;
+      const dia = root.getAttribute('data-dia') || todayIso;
+      if (!force && savedDay === dia) return;
+
+      const cards = dom.$$(SEL.preyCards, root);
+      const activeLv = dom.getActivePokemon()?.level ?? 1;
+      const huntTarget = normalizeText(dom.getCurrentHunt()?.targetName);
+
+      for (const card of cards) {
+        const spinBtn = dom.$(SEL.preySpinBtn, card);
+        if (spinBtn && !spinBtn.hidden && !spinBtn.disabled && dom.isInteractable(spinBtn)) {
+          spinBtn.click();
+          await dom.waitFor(() => dom.$(SEL.preyChooseBox, card), 2400, 90, ctx.isAlive);
+          await dom.sleep(240);
+        }
+        const chooseBox = dom.$(SEL.preyChooseBox, card);
+        if (chooseBox) {
+          const cells = dom.$$(SEL.preyPokeCells, card).filter(dom.isInteractable);
+          if (cells.length > 0) {
+            const byHunt = huntTarget
+              ? cells.find((c) => normalizeText(`${c.title} ${c.textContent}`).includes(huntTarget))
+              : null;
+            const byLv = [...cells]
+              .map((c) => ({ c, lv: parseLevel(c.textContent || c.title) ?? 9999 }))
+              .filter((x) => x.lv <= activeLv)
+              .sort((a, b) => b.lv - a.lv)[0]?.c;
+            const pick = byHunt || byLv || cells[0];
+            pick.click();
+            await dom.sleep(280);
+            const confirm = dom.$(SEL.confirmarSim) || dom.findClickableByText('Confirmar');
+            if (confirm && dom.isInteractable(confirm)) confirm.click();
+            ctx.pushEvent('ok', '🎯 Prey grátis do dia escolhida!');
+            await dom.sleep(320);
+          }
+        }
+      }
+
+      if (cards.length > 0 && cards.every((c) => c.classList.contains('completa'))) {
+        storage.setRaw(STORAGE_KEYS.PREY_DAY, dia);
+      }
+    } finally {
+      await dom.closeActiveModal();
+    }
+  }, { force });
+}
+async function hopTopCatchRoute(ctx, force = false) {
+  const { state, dom } = ctx;
+  return ctx.withModalLock('Top Catch Hop', async () => {
+    const poke = dom.getActivePokemon();
+    const modal = await openMapModal(ctx);
+    if (!modal) return false;
+
+    let candidates = [];
+    try {
+      candidates = await collectMapCandidates(ctx, modal, {
+        poke,
+        useTypeAdvantage: false,
+        pokedexFilter: 'Top Catch',
+        ascending: true,
+      });
+      candidates = candidates.filter((c) => !c.isCurrent);
+    } finally {
+      await dom.closeActiveModal();
+    }
+
+    if (candidates.length === 0) {
+      ctx.setNote('Top Catch: todas as rotas liberadas já concluídas!');
+      return false;
+    }
+
+    const unseen = candidates.filter((c) => !state.visitedTopCatch.includes(c.signature));
+    const next = unseen[0] || candidates[0];
+    state.visitedTopCatch = [...state.visitedTopCatch.slice(-15), next.signature];
+
+    const ok = await travelToCandidate(ctx, next);
+    if (ok) {
+      ctx.pushEvent('info', `🗺️ Top Catch -> ${next.regionName} (Nv ${next.areaLevel})`);
+      ctx.setNote(`Top Catch: ${next.regionName} Nv ${next.areaLevel}`);
+    }
+    return ok;
+  }, { force });
+}
+async function goNextManualQueueHunt(ctx) {
+  const { config, state, dom, storage } = ctx;
+  const entries = parseManualQueue(config.extras.manualQueueText);
+  if (entries.length === 0) {
+    ctx.setNote('Fila vazia: digite ou cole rotas na aba Avançado.');
+    return false;
+  }
+
+  return ctx.withModalLock('Fila /hunt', async () => {
+    const poke = dom.getActivePokemon();
+    const modal = await openMapModal(ctx);
+    if (!modal) return false;
+
+    let candidates = [];
+    try {
+      candidates = await collectMapCandidates(ctx, modal, {
+        poke,
+        maxLevelOverride: 99999,
+        useTypeAdvantage: false,
+      });
+    } finally {
+      await dom.closeActiveModal();
+    }
+
+    const saved = storage.getJson(STORAGE_KEYS.QUEUE, { index: 0 });
+    const startIdx = (Number(saved.index) || 0) % entries.length;
+
+    for (let offset = 0; offset < entries.length; offset++) {
+      const idx = (startIdx + offset) % entries.length;
+      const item = entries[idx];
+      const needle = normalizeText(item.name);
+
+      const matches = candidates.filter(
+        (c) =>
+          normalizeText(c.regionName).includes(needle) ||
+          normalizeText(c.title).includes(needle) ||
+          normalizeText(c.labelText).includes(needle)
+      );
+      const chosen = (item.level && matches.find((c) => c.areaLevel === item.level)) || matches[0];
+      if (!chosen) continue;
+
+      storage.setJson(STORAGE_KEYS.QUEUE, { index: (idx + 1) % entries.length });
+      state.queueIndex = (idx + 1) % entries.length;
+
+      const ok = await travelToCandidate(ctx, chosen);
+      if (ok) {
+        ctx.pushEvent('ok', `📋 Fila /hunt (${idx + 1}/${entries.length}): ${chosen.regionName} Nv${chosen.areaLevel}`);
+        ctx.setNote(`Fila: ${chosen.regionName} Nv${chosen.areaLevel}`);
+        return true;
+      }
+    }
+
+    ctx.setNote('Nenhuma rota da fila encontrada entre as áreas liberadas.');
+    return false;
+  }, { force: true });
+}
+
+// --- src/ui/hud-styles.js ---
+const HUD_CSS = `
+  :host {
+    all: initial;
+    position: fixed;
+    z-index: 2147483640;
+    font-family: 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif;
+    font-size: 12px;
+    color: #e2e8f0;
+    user-select: none;
+  }
+  * {
+    box-sizing: border-box;
+  }
+  .panel {
+    width: 332px;
+    background: rgba(13, 19, 33, 0.95);
+    backdrop-filter: blur(10px);
+    border: 1px solid rgba(96, 165, 250, 0.35);
+    border-radius: 12px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.65);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  .panel.min {
+    width: 240px;
+  }
+  .head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 10px;
+    background: linear-gradient(135deg, rgba(30, 41, 59, 0.95), rgba(15, 23, 42, 0.95));
+    border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+    cursor: grab;
+  }
+  .head:active {
+    cursor: grabbing;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-weight: 700;
+    font-size: 12.5px;
+    color: #f8fafc;
+  }
+  .dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: #22c55e;
+    box-shadow: 0 0 8px #22c55e;
+    flex-shrink: 0;
+  }
+  .dot.paused {
+    background: #f59e0b;
+    box-shadow: 0 0 8px #f59e0b;
+  }
+  .dot.shiny {
+    background: #fde047;
+    box-shadow: 0 0 10px #fde047;
+  }
+  .dot.center {
+    background: #38bdf8;
+    box-shadow: 0 0 8px #38bdf8;
+  }
+  .head-btns {
+    display: flex;
+    gap: 4px;
+  }
+  .icon-btn {
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    background: rgba(51, 65, 85, 0.55);
+    color: #f1f5f9;
+    height: 22px;
+    min-width: 22px;
+    padding: 0 6px;
+    border-radius: 6px;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .icon-btn:hover {
+    background: rgba(71, 85, 105, 0.85);
+  }
+  .icon-btn.pause-on {
+    background: rgba(245, 158, 11, 0.28);
+    border-color: rgba(251, 191, 36, 0.55);
+    color: #fef3c7;
+  }
+  .summary-bar {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px 8px;
+    padding: 7px 10px;
+    background: rgba(30, 41, 59, 0.52);
+    border-bottom: 1px solid rgba(148, 163, 184, 0.12);
+    font-size: 11px;
+  }
+  .sum-item {
+    display: flex;
+    justify-content: space-between;
+    gap: 4px;
+    overflow: hidden;
+  }
+  .sum-item.wide {
+    grid-column: span 2;
+  }
+  .sum-lbl {
+    color: #94a3b8;
+    flex-shrink: 0;
+  }
+  .sum-val {
+    color: #f8fafc;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    text-align: right;
+  }
+  .sum-val.center-tag {
+    color: #38bdf8;
+  }
+  .sum-val.target-tag {
+    color: #fbbf24;
+  }
+  .hp-mini {
+    grid-column: span 2;
+    height: 5px;
+    background: rgba(15, 23, 42, 0.85);
+    border-radius: 999px;
+    overflow: hidden;
+    margin-top: 1px;
+  }
+  .hp-mini-fill {
+    height: 100%;
+    background: linear-gradient(90deg, #22c55e, #4ade80);
+    transition: width 0.25s ease;
+  }
+  .hp-mini-fill.low {
+    background: linear-gradient(90deg, #ef4444, #f97316);
+  }
+
+  .panel.min .tabs,
+  .panel.min .body {
+    display: none;
+  }
+
+  .tabs {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    background: rgba(15, 23, 42, 0.8);
+    border-bottom: 1px solid rgba(148, 163, 184, 0.15);
+  }
+  .tab {
+    border: none;
+    background: transparent;
+    color: #94a3b8;
+    padding: 7px 3px;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    border-bottom: 2px solid transparent;
+    transition: color 0.15s, background 0.15s;
+  }
+  .tab:hover {
+    color: #e2e8f0;
+    background: rgba(255, 255, 255, 0.03);
+  }
+  .tab.active {
+    color: #ffffff;
+    border-bottom-color: #3b82f6;
+    background: rgba(59, 130, 246, 0.14);
+  }
+
+  .body {
+    padding: 9px 10px;
+    max-height: 410px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .pane {
+    display: none;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .pane.active {
+    display: flex;
+  }
+  .card {
+    background: rgba(30, 41, 59, 0.45);
+    border: 1px solid rgba(148, 163, 184, 0.14);
+    border-radius: 8px;
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .card.highlight {
+    border-color: rgba(251, 191, 36, 0.38);
+    background: rgba(251, 191, 36, 0.06);
+  }
+  .card-title {
+    font-size: 10.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.4px;
+    color: #93c5fd;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .card.highlight .card-title {
+    color: #fcd34d;
+  }
+  .row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .grid2 {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .field label {
+    font-size: 10.5px;
+    color: #94a3b8;
+  }
+  input[type="text"],
+  input[type="number"],
+  select,
+  textarea {
+    width: 100%;
+    background: rgba(15, 23, 42, 0.85);
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    color: #f8fafc;
+    border-radius: 6px;
+    padding: 5px 7px;
+    font-size: 11px;
+    font-family: inherit;
+    user-select: text;
+  }
+  input:focus,
+  select:focus,
+  textarea:focus {
+    outline: none;
+    border-color: #60a5fa;
+  }
+  textarea {
+    min-height: 46px;
+    max-height: 110px;
+    resize: vertical;
+  }
+  .tog {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 7px;
+    border-radius: 6px;
+    background: rgba(15, 23, 42, 0.55);
+    border: 1px solid rgba(148, 163, 184, 0.16);
+    cursor: pointer;
+    font-size: 11px;
+  }
+  .tog.on {
+    background: rgba(34, 197, 94, 0.14);
+    border-color: rgba(34, 197, 94, 0.48);
+  }
+  .tog span.state {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(148, 163, 184, 0.18);
+    color: #cbd5e1;
+  }
+  .tog.on span.state {
+    background: rgba(34, 197, 94, 0.28);
+    color: #86efac;
+  }
+  .btn {
+    border: 1px solid rgba(148, 163, 184, 0.25);
+    background: rgba(51, 65, 85, 0.65);
+    color: #f1f5f9;
+    border-radius: 6px;
+    padding: 6px 8px;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    text-align: center;
+  }
+  .btn:hover {
+    background: rgba(71, 85, 105, 0.9);
+  }
+  .btn.primary {
+    background: rgba(37, 99, 235, 0.35);
+    border-color: rgba(96, 165, 250, 0.55);
+    color: #eff6ff;
+  }
+  .btn.primary:hover {
+    background: rgba(37, 99, 235, 0.52);
+  }
+  .btn.success {
+    background: rgba(16, 185, 129, 0.25);
+    border-color: rgba(52, 211, 153, 0.5);
+    color: #ecfdf5;
+  }
+  .btn.warn {
+    background: rgba(245, 158, 11, 0.26);
+    border-color: rgba(251, 191, 36, 0.6);
+    color: #fef3c7;
+  }
+  .btn.warn:hover {
+    background: rgba(245, 158, 11, 0.4);
+  }
+  .btn.sm {
+    padding: 4px 7px;
+    font-size: 10.5px;
+  }
+  .team-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    max-height: 215px;
+    overflow-y: auto;
+  }
+  .team-item {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 6px 7px;
+    border-radius: 7px;
+    background: rgba(15, 23, 42, 0.65);
+    border: 1px solid rgba(148, 163, 184, 0.16);
+    font-size: 11px;
+    cursor: pointer;
+  }
+  .team-item:hover {
+    border-color: rgba(96, 165, 250, 0.48);
+  }
+  .team-item.active {
+    border-color: rgba(59, 130, 246, 0.7);
+    background: rgba(59, 130, 246, 0.16);
+  }
+  .team-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .team-left {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    overflow: hidden;
+  }
+  .rank-badge {
+    font-size: 10px;
+    font-weight: 800;
+    padding: 1px 6px;
+    border-radius: 5px;
+    letter-spacing: 0.3px;
+    flex-shrink: 0;
+  }
+  .rank-splus { background: rgba(250, 204, 21, 0.25); color: #fde047; border: 1px solid rgba(250, 204, 21, 0.65); }
+  .rank-s { background: rgba(168, 85, 247, 0.25); color: #d8b4fe; border: 1px solid rgba(168, 85, 247, 0.6); }
+  .rank-a { background: rgba(34, 197, 94, 0.22); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.55); }
+  .rank-b { background: rgba(56, 189, 248, 0.2); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.5); }
+  .rank-c { background: rgba(251, 146, 60, 0.2); color: #fdba74; border: 1px solid rgba(251, 146, 60, 0.5); }
+  .rank-d { background: rgba(239, 68, 68, 0.22); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.55); }
+  .rank-mid { background: rgba(148, 163, 184, 0.18); color: #cbd5e1; border: 1px solid rgba(148, 163, 184, 0.35); }
+  .team-meta {
+    font-size: 10px;
+    color: #cbd5e1;
+    line-height: 1.3;
+  }
+  .team-ivs {
+    font-size: 9.5px;
+    color: #94a3b8;
+    font-family: ui-monospace, Consolas, monospace;
+  }
+  .team-verdict {
+    font-size: 9.8px;
+    color: #93c5fd;
+  }
+  .team-box-tip {
+    font-size: 9.8px;
+    color: #fde047;
+    font-weight: 600;
+  }
+  .team-hp {
+    font-size: 10px;
+    color: #86efac;
+    font-weight: 600;
+    flex-shrink: 0;
+  }
+  .team-hp.low {
+    color: #fca5a5;
+  }
+  .events {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    max-height: 95px;
+    overflow-y: auto;
+    font-size: 10.5px;
+    background: rgba(15, 23, 42, 0.65);
+    padding: 5px 7px;
+    border-radius: 6px;
+  }
+  .ev {
+    color: #cbd5e1;
+    line-height: 1.35;
+  }
+  .ev.ok { color: #86efac; }
+  .ev.warn { color: #fcd34d; }
+  .ev.shiny { color: #fde047; font-weight: 700; }
+  .ev.info { color: #93c5fd; }
+
+  .rec-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-top: 2px;
+  }
+  .rec-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 4px 6px;
+    border-radius: 6px;
+    background: rgba(15, 23, 42, 0.62);
+    border: 1px solid rgba(148, 163, 184, 0.14);
+    font-size: 10.5px;
+  }
+  .rec-info {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .rec-name {
+    color: #f8fafc;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .rec-sub {
+    color: #94a3b8;
+    font-size: 9.8px;
+  }
+  .mult-good { color: #4ade80; font-weight: 700; }
+  .mult-bad { color: #f87171; font-weight: 700; }
+  .mult-ok { color: #cbd5e1; font-weight: 600; }
+
+  .foot {
+    padding: 6px 10px;
+    font-size: 10.5px;
+    color: #93c5fd;
+    background: rgba(15, 23, 42, 0.9);
+    border-top: 1px solid rgba(148, 163, 184, 0.14);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+`;
+
+// --- src/ui/game-overlays.js ---
+const INLINE_STYLE_ID = 'pih-inline-badges-style';
+const BADGE_CLASS = 'pih-inline-badge';
+
+const INLINE_CSS = `
+  .${BADGE_CLASS} {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    margin-left: 5px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+    font-size: 10px;
+    font-weight: 800;
+    line-height: 1.25;
+    letter-spacing: 0.2px;
+    vertical-align: middle;
+    white-space: nowrap;
+    cursor: help;
+  }
+  .${BADGE_CLASS}.rank-splus { background: rgba(250, 204, 21, 0.25); color: #fde047; border: 1px solid rgba(250, 204, 21, 0.7); }
+  .${BADGE_CLASS}.rank-s { background: rgba(168, 85, 247, 0.26); color: #e9d5ff; border: 1px solid rgba(168, 85, 247, 0.65); }
+  .${BADGE_CLASS}.rank-a { background: rgba(34, 197, 94, 0.24); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.6); }
+  .${BADGE_CLASS}.rank-b { background: rgba(56, 189, 248, 0.22); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.55); }
+  .${BADGE_CLASS}.rank-c { background: rgba(251, 146, 60, 0.22); color: #fdba74; border: 1px solid rgba(251, 146, 60, 0.55); }
+  .${BADGE_CLASS}.rank-d { background: rgba(239, 68, 68, 0.25); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.6); }
+  .${BADGE_CLASS}.rank-mid { background: rgba(148, 163, 184, 0.2); color: #cbd5e1; border: 1px solid rgba(148, 163, 184, 0.4); }
+  .${BADGE_CLASS}.box-tip { background: rgba(234, 179, 8, 0.24); color: #fef08a; border: 1px solid rgba(250, 204, 21, 0.65); font-size: 9.5px; }
+  .${BADGE_CLASS}.mult-good { background: rgba(34, 197, 94, 0.24); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.6); }
+  .${BADGE_CLASS}.mult-ok { background: rgba(148, 163, 184, 0.2); color: #e2e8f0; border: 1px solid rgba(148, 163, 184, 0.45); }
+  .${BADGE_CLASS}.mult-bad { background: rgba(239, 68, 68, 0.26); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.65); }
+`;
+
+function ensureInlineStyles(doc) {
+  if (!doc || doc.getElementById(INLINE_STYLE_ID)) return;
+  const style = doc.createElement('style');
+  style.id = INLINE_STYLE_ID;
+  style.textContent = INLINE_CSS;
+  (doc.head || doc.documentElement).appendChild(style);
+}
+function clearGameOverlays(doc) {
+  if (!doc) return;
+  doc.querySelectorAll(`.${BADGE_CLASS}`).forEach((el) => el.remove());
+  doc.getElementById(INLINE_STYLE_ID)?.remove();
+}
+
+function buildTooltip(rated, boxTip) {
+  const lines = [];
+  if (rated) {
+    const parts = [`Rank ${rated.rank}`];
+    if (rated.ivTotal != null) parts.push(`IV ${rated.ivTotal}/186 (${rated.ivPct}%)`);
+    if (rated.potencia != null) parts.push(`P${rated.potencia}`);
+    if (rated.qualidade != null) parts.push(`Q ${rated.qualidade.toFixed(2).replace('.', ',')}`);
+    if (rated.nota != null) parts.push(`Nota ${rated.nota.toFixed(2).replace('.', ',')}`);
+    lines.push(parts.join(' · '));
+    if (rated.breakdown) {
+      const b = rated.breakdown;
+      lines.push(`HP ${b.hp} · Atk ${b.atk} · Def ${b.def} · SpA ${b.spAtk} · SpD ${b.spDef} · Spe ${b.speed}`);
+    }
+    if (rated.verdict) lines.push(rated.verdict);
+  }
+  if (boxTip?.text) lines.push(boxTip.text);
+  return lines.join('\n');
+}
+
+function upsertBadge(doc, hostEl, slotKey, { text, cls, title }) {
+  if (!hostEl) return;
+  const sig = `${text}|${cls}|${title}`;
+  let el = hostEl.querySelector(`.${BADGE_CLASS}[data-pih-slot="${slotKey}"]`);
+  if (el && el.dataset.pihSig === sig) return;
+  if (!el) {
+    el = doc.createElement('span');
+    el.dataset.pihSlot = slotKey;
+    hostEl.appendChild(el);
+  }
+  el.className = `${BADGE_CLASS} ${cls}`;
+  el.textContent = text;
+  el.title = title;
+  el.dataset.pihSig = sig;
+}
+
+function removeBadge(hostEl, slotKey) {
+  if (!hostEl) return;
+  hostEl.querySelector(`.${BADGE_CLASS}[data-pih-slot="${slotKey}"]`)?.remove();
+}
+
+/**
+ * Injeta e atualiza selos de Rank (S+..D) na barra da equipe (#time), no Pokémon ativo (#ativo-card)
+ * e o multiplicador de dano na barra da hunt (#hud-hunt) do próprio jogo.
+ */
+function syncGameOverlays(ctx) {
+  const { config, state, dom } = ctx;
+  const doc = dom.doc;
+  if (!doc) return;
+
+  if (config.extras?.showInlineBadges === false) {
+    clearGameOverlays(doc);
+    return;
+  }
+
+  ensureInlineStyles(doc);
+
+  const bridgeTeam = state.bridge?.teamDetails || [];
+  const boxBestMap = state.bridge?.boxBestBySpecies || {};
+
+  // 1) Selos de Rank na lista lateral da equipe do jogo (#time .poke-linha)
+  const teamRows = dom.$$(`${SEL.teamList} ${SEL.teamRow}`);
+  teamRows.forEach((row, idx) => {
+    const rowId = row.getAttribute('data-id') || '';
+    const detail =
+      bridgeTeam.find((b) => rowId && String(b.id) === String(rowId)) ||
+      bridgeTeam[idx] ||
+      null;
+    const host = dom.$(SEL.teamRowName, row) || dom.$(SEL.teamRowInfo, row) || row;
+
+    if (!detail) {
+      removeBadge(host, 'rank');
+      removeBadge(host, 'box');
+      return;
+    }
+
+    const rated = ratePokemonStats(detail);
+    const boxTip =
+      detail.speciesId != null
+        ? compareWithBoxBest(detail, boxBestMap[String(detail.speciesId)])
+        : null;
+
+    if (rated && rated.score != null) {
+      upsertBadge(doc, host, 'rank', {
+        text: rated.rank,
+        cls: rated.tierClass,
+        title: buildTooltip(rated, boxTip),
+      });
+    } else {
+      removeBadge(host, 'rank');
+    }
+
+    if (boxTip) {
+      upsertBadge(doc, host, 'box', {
+        text: '★Box',
+        cls: 'box-tip',
+        title: boxTip.text,
+      });
+    } else {
+      removeBadge(host, 'box');
+    }
+  });
+
+  // 2) Selo de Rank + IV% no card do Pokémon Ativo (#ativo-card .ativo-nome)
+  const activeCard = dom.$(SEL.ativoCard);
+  if (activeCard) {
+    const activeHost = dom.$(SEL.ativoNome, activeCard) || activeCard;
+    const activeRowId = dom.$(SEL.teamRowActive)?.getAttribute('data-id') || '';
+    const activeDetail =
+      bridgeTeam.find((b) => activeRowId && String(b.id) === String(activeRowId)) ||
+      bridgeTeam[0] ||
+      null;
+    const rated = activeDetail ? ratePokemonStats(activeDetail) : null;
+    if (rated && rated.score != null) {
+      const ivTxt = rated.ivPct != null ? ` ${rated.ivPct}%` : '';
+      const boxTip =
+        activeDetail.speciesId != null
+          ? compareWithBoxBest(activeDetail, boxBestMap[String(activeDetail.speciesId)])
+          : null;
+      upsertBadge(doc, activeHost, 'active-rank', {
+        text: `${rated.rank}${ivTxt}`,
+        cls: rated.tierClass,
+        title: buildTooltip(rated, boxTip),
+      });
+    } else {
+      removeBadge(activeHost, 'active-rank');
+    }
+  }
+
+  // 3) Multiplicador elemental da Hunt atual como irmão logo após #hud-hunt (sem alterar textContent de #hud-hunt!)
+  const hudHuntEl = dom.$(SEL.hudHunt);
+  if (hudHuntEl && hudHuntEl.parentElement) {
+    const parent = hudHuntEl.parentElement;
+    const currentSlug = state.bridge?.huntSlug;
+    const huntObj = currentSlug ? (state.bridge?.hunts || []).find((h) => h.slug === currentSlug) : null;
+    const activePoke = dom.getActivePokemon();
+
+    if (huntObj && activePoke && !state.bridge?.noCentro) {
+      const ev = evaluateHuntForPokemon(huntObj, activePoke, {
+        focusMode: config.grind.focusMode,
+        preferTypeAdvantage: true,
+      });
+      const cls = ev.offMult >= 2 ? 'mult-good' : ev.offMult < 1 ? 'mult-bad' : 'mult-ok';
+      const title = `Dano do seu ${activePoke.name} nesta hunt: ${ev.offMult}× (dano recebido: ${ev.defMult}×)`;
+      const text = `${ev.offMult}×`;
+      const sig = `${text}|${cls}|${title}`;
+      let badge = parent.querySelector(`.${BADGE_CLASS}[data-pih-slot="hunt-mult"]`);
+      if (!badge || badge.dataset.pihSig !== sig) {
+        if (!badge) {
+          badge = doc.createElement('span');
+          badge.dataset.pihSlot = 'hunt-mult';
+          hudHuntEl.insertAdjacentElement('afterend', badge);
+        }
+        badge.className = `${BADGE_CLASS} ${cls}`;
+        badge.textContent = text;
+        badge.title = title;
+        badge.dataset.pihSig = sig;
+      }
+    } else {
+      removeBadge(parent, 'hunt-mult');
+    }
+  }
+}
+
+// --- src/ui/hud.js ---
+function createHudController(ctx) {
+  const { config, state, dom } = ctx;
+  const doc = dom.doc;
+  const win = dom.win;
+
+  let hostEl = null;
+  let shadow = null;
+  let panelEl = null;
+  let lastManualHuntSig = '';
+  const refs = {};
+
+  const toggleBool = (obj, key) => {
+    obj[key] = !obj[key];
+    ctx.saveConfig();
+    render();
+  };
+
+  function buildTemplate() {
+    return `
+      <style>${HUD_CSS}</style>
+      <div class="panel ${config.hud.minimized ? 'min' : ''}" id="pih-panel">
+        <div class="head" id="pih-drag">
+          <div class="brand">
+            <span class="dot" id="pih-dot"></span>
+            <span>PokeIdle Companion</span>
+          </div>
+          <div class="head-btns">
+            <button class="icon-btn" id="btn-pause" title="Pausar / Retomar">${config.paused ? '▶' : '⏸'}</button>
+            <button class="icon-btn" id="btn-min" title="Minimizar / Expandir">${config.hud.minimized ? '+' : '−'}</button>
+          </div>
+        </div>
+
+        <div class="summary-bar">
+          <div class="sum-item wide">
+            <span class="sum-lbl">Pokémon</span>
+            <span class="sum-val" id="sum-poke">—</span>
+          </div>
+          <div class="hp-mini"><div class="hp-mini-fill" id="sum-hp-bar" style="width:100%"></div></div>
+          <div class="sum-item wide">
+            <span class="sum-lbl">Local</span>
+            <span class="sum-val" id="sum-loc">—</span>
+          </div>
+          <div class="sum-item">
+            <span class="sum-lbl">XP/h</span>
+            <span class="sum-val" id="sum-xph">—</span>
+          </div>
+          <div class="sum-item">
+            <span class="sum-lbl">Abates/m</span>
+            <span class="sum-val" id="sum-kpm">—</span>
+          </div>
+          <div class="sum-item wide" id="sum-target-row" style="display:none">
+            <span class="sum-lbl">🎯 Alvo</span>
+            <span class="sum-val target-tag" id="sum-target">—</span>
+          </div>
+        </div>
+
+        <div class="tabs">
+          <button class="tab" data-tab="grind">⚔️ Grind</button>
+          <button class="tab" data-tab="capture">🎯 Captura</button>
+          <button class="tab" data-tab="team">🐾 Equipe</button>
+          <button class="tab" data-tab="extras">⚙️ Extras</button>
+        </div>
+
+        <div class="body">
+          <!-- ABA 1: GRIND & CENTRO -->
+          <div class="pane" data-pane="grind">
+            <div class="card">
+              <div class="card-title">
+                <span>🏥 Centro Pokémon (Anti-Parada)</span>
+                <span id="lbl-wipes">0 retornos</span>
+              </div>
+              <div class="row" style="font-size:10.5px;color:#94a3b8;">
+                <span>Conexão Enfermeira:</span>
+                <b id="lbl-bridge-status" style="color:#fcd34d;">Sincronizando...</b>
+              </div>
+              <div class="tog" id="tog-center-rec">
+                <span>Voltar para a hunt após wipe</span>
+                <span class="state"></span>
+              </div>
+              <div class="tog" id="tog-center-fallback">
+                <span>Recuar p/ rota fraca se morrer repetido</span>
+                <span class="state"></span>
+              </div>
+              <div class="grid2">
+                <div class="field">
+                  <label>Espera no Centro (s)</label>
+                  <input type="number" id="inp-center-wait" min="2" max="60" />
+                </div>
+                <div class="field">
+                  <label>Mortes p/ recuar</label>
+                  <input type="number" id="inp-center-wipes" min="1" max="10" />
+                </div>
+              </div>
+              <button class="btn sm" id="btn-recover-now">🏥 Forçar Retorno do Centro Agora</button>
+            </div>
+
+            <div class="card">
+              <div class="card-title">
+                <span>⚡ Grind de XP & Rotas</span>
+                <span id="lbl-day-type">Dia: —</span>
+              </div>
+              <div class="grid2">
+                <button class="btn primary" id="btn-best-xp">🚀 Melhor Hunt XP</button>
+                <button class="btn" id="btn-bench-xp">📊 Testar Top 3</button>
+              </div>
+              <div class="grid2">
+                <div class="field">
+                  <label>Foco da Rota</label>
+                  <select id="sel-focus-mode">
+                    <option value="xp">Máximo XP</option>
+                    <option value="seguro">100% Seguro</option>
+                    <option value="equilibrado">XP + Ouro</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label>Margem Nível (+)</label>
+                  <input type="number" id="inp-lv-margin" min="-10" max="15" />
+                </div>
+              </div>
+              <div class="tog" id="tog-type-adv">
+                <span>Priorizar Vantagem Elemental</span>
+                <span class="state"></span>
+              </div>
+              <div class="tog" id="tog-auto-adv">
+                <span>Avançar rota a cada +<b id="lbl-step-val">5</b> níveis</span>
+                <span class="state"></span>
+              </div>
+              <div class="field" style="margin-top:2px">
+                <label>🗺️ Selecionar Rota Manualmente (liberadas)</label>
+                <div class="row">
+                  <select id="sel-manual-hunt">
+                    <option value="">Carregando rotas...</option>
+                  </select>
+                  <button class="btn sm primary" id="btn-go-manual-hunt" style="flex-shrink:0">Ir</button>
+                </div>
+              </div>
+              <div class="field" style="margin-top:2px">
+                <label>🎯 Top 3 Hunts p/ seu Pokémon (por Vantagem + XP)</label>
+                <div class="rec-list" id="rec-hunts-box">
+                  <div class="ev">Carregando recomendações...</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- ABA 2: CAPTURA & ALVO -->
+          <div class="pane" data-pane="capture">
+            <div class="card highlight">
+              <div class="card-title">
+                <span>🎯 Caçar Pokémon e Parar</span>
+                <span id="lbl-target-prog">0 / 1</span>
+              </div>
+              <div class="tog" id="tog-target-mode">
+                <span>Ativar Captura por Meta</span>
+                <span class="state"></span>
+              </div>
+              <div class="field">
+                <label>Nome do(s) Pokémon (ex: Abra, Pikachu)</label>
+                <div class="row">
+                  <input type="text" id="inp-target-species" placeholder="Digite a espécie..." />
+                  <button class="btn sm" id="btn-use-current-hunt" title="Preencher com o Pokémon da hunt atual">Atual</button>
+                </div>
+              </div>
+              <div class="grid2">
+                <div class="field">
+                  <label>Qtd. para capturar</label>
+                  <input type="number" id="inp-target-goal" min="1" max="999" />
+                </div>
+                <div class="field">
+                  <label>Progresso atual</label>
+                  <button class="btn sm" id="btn-reset-target" style="margin-top:2px">Zerar Contador</button>
+                </div>
+              </div>
+              <div class="tog" id="tog-target-only">
+                <span>Jogar bola APENAS no alvo (economizar)</span>
+                <span class="state"></span>
+              </div>
+              <div class="field">
+                <label>Ao concluir a captura:</label>
+                <select id="sel-target-complete">
+                  <option value="stop_capture">Parar captura e continuar no XP</option>
+                  <option value="pause_all">Pausar extensão + alerta sonoro</option>
+                  <option value="go_center">Voltar ao Centro Pokémon e parar</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-title">
+                <span>🔴 Captura Geral & Shinies</span>
+                <span id="lbl-catches">0 capturas</span>
+              </div>
+              <div class="tog" id="tog-auto-catch">
+                <span>Capturar Caídos Automaticamente</span>
+                <span class="state"></span>
+              </div>
+              <div class="tog" id="tog-shiny-guard">
+                <span>✨ Guardião de Shiny (Alerta + Melhor Bola)</span>
+                <span class="state"></span>
+              </div>
+              <div class="field">
+                <label>Pokébola Preferida (Normais)</label>
+                <select id="sel-ball-pref">
+                  <option value="auto">Automática (inteligente por nível)</option>
+                  <option value="poke">Poke Ball</option>
+                  <option value="great">Great Ball</option>
+                  <option value="super">Super Ball</option>
+                  <option value="ultra">Ultra Ball</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <!-- ABA 3: EQUIPE -->
+          <div class="pane" data-pane="team">
+            <div class="card">
+              <div class="card-title">
+                <span>🐾 Meus Pokémons (Clique p/ ativar)</span>
+                <span id="lbl-team-count">0</span>
+              </div>
+              <div class="team-list" id="team-list-box">
+                <div class="ev">Carregando equipe...</div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-title">
+                <span>🔄 Rotação & Evolução</span>
+              </div>
+              <div class="field">
+                <label>Modo de Treino da Equipe</label>
+                <select id="sel-team-mode">
+                  <option value="off">Desligado (manter atual)</option>
+                  <option value="equilibrar">Equilibrar Time (upa o mais fraco)</option>
+                  <option value="meta_nivel">Meta de Nível (upa até Nv X e troca)</option>
+                  <option value="sazonal">Tipo do Dia Sazonal (bônus diário)</option>
+                </select>
+              </div>
+              <div class="grid2">
+                <div class="field">
+                  <label>Meta de Nível (Nv)</label>
+                  <input type="number" id="inp-team-cap" min="2" max="50000" />
+                </div>
+                <div class="field">
+                  <label>Resgate se HP &lt; (%)</label>
+                  <input type="number" id="inp-rescue-hp" min="15" max="85" />
+                </div>
+              </div>
+              <div class="tog" id="tog-auto-evolve">
+                <span>Auto-Evoluir Seguro (sem Shiny Stone)</span>
+                <span class="state"></span>
+              </div>
+            </div>
+          </div>
+
+          <!-- ABA 4: EXTRAS / AVANÇADO -->
+          <div class="pane" data-pane="extras">
+            <div class="card">
+              <div class="card-title"><span>🎁 Bônus Diários & Desempenho</span></div>
+              <div class="tog" id="tog-daily-pass">
+                <span>Resgatar Passe Diário Grátis</span>
+                <span class="state"></span>
+              </div>
+              <div class="tog" id="tog-free-prey">
+                <span>Roletar Prey Grátis do Dia</span>
+                <span class="state"></span>
+              </div>
+              <div class="tog" id="tog-eco-mode">
+                <span>🍃 Modo Leve (reduzir animações CSS)</span>
+                <span class="state"></span>
+              </div>
+              <div class="tog" id="tog-inline-badges">
+                <span>🏷️ Mostrar Ranks na interface do jogo</span>
+                <span class="state"></span>
+              </div>
+              <div class="grid2">
+                <button class="btn sm" id="btn-claim-now">🎁 Checar Bônus</button>
+                <button class="btn sm" id="btn-top-catch">🗺️ Rota Top Catch</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-title"><span>📋 Fila /hunt Manual</span></div>
+              <textarea id="inp-manual-queue" placeholder="Ex: Kakuna Nv 10&#10;Geodude Nv 14"></textarea>
+              <button class="btn sm primary" id="btn-next-queue">▶ Ir para Próxima da Fila</button>
+            </div>
+
+            <div class="card">
+              <div class="card-title">
+                <span>📜 Eventos Recentes</span>
+                <button class="btn sm" id="btn-clear-events">Limpar</button>
+              </div>
+              <div class="events" id="events-box"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="foot" id="pih-foot">Pronto para refinar seu farm!</div>
+      </div>
+    `;
+  }
+
+  function setupDragging(dragBar) {
+    let dragging = false;
+    let startX = 0;
+    let startY = 0;
+    let origLeft = 0;
+    let origTop = 0;
+
+    dragBar.addEventListener('mousedown', (e) => {
+      if (e.target.closest('button')) return;
+      dragging = true;
+      startX = e.clientX;
+      startY = e.clientY;
+      origLeft = config.hud.left;
+      origTop = config.hud.top;
+      e.preventDefault();
+    });
+
+    win.addEventListener('mousemove', (e) => {
+      if (!dragging || !hostEl) return;
+      const maxL = Math.max(20, (win.innerWidth || 1024) - 80);
+      const maxT = Math.max(20, (win.innerHeight || 768) - 44);
+      config.hud.left = Math.max(4, Math.min(maxL, origLeft + (e.clientX - startX)));
+      config.hud.top = Math.max(4, Math.min(maxT, origTop + (e.clientY - startY)));
+      hostEl.style.left = `${config.hud.left}px`;
+      hostEl.style.top = `${config.hud.top}px`;
+    });
+
+    win.addEventListener('mouseup', () => {
+      if (dragging) {
+        dragging = false;
+        ctx.saveConfig();
+      }
+    });
+  }
+
+  function bindEvents() {
+    const q = (sel) => shadow.querySelector(sel);
+
+    refs.panel = q('#pih-panel');
+    refs.dot = q('#pih-dot');
+    refs.btnPause = q('#btn-pause');
+    refs.btnMin = q('#btn-min');
+    refs.sumPoke = q('#sum-poke');
+    refs.sumHpBar = q('#sum-hp-bar');
+    refs.sumLoc = q('#sum-loc');
+    refs.sumXph = q('#sum-xph');
+    refs.sumKpm = q('#sum-kpm');
+    refs.sumTargetRow = q('#sum-target-row');
+    refs.sumTarget = q('#sum-target');
+    refs.foot = q('#pih-foot');
+
+    setupDragging(q('#pih-drag'));
+
+    refs.btnPause.addEventListener('click', () => {
+      config.paused = !config.paused;
+      ctx.saveConfig();
+      ctx.setNote(config.paused ? 'Automação pausada pelo usuário.' : 'Automação retomada!');
+      render();
+    });
+
+    refs.btnMin.addEventListener('click', () => {
+      config.hud.minimized = !config.hud.minimized;
+      ctx.saveConfig();
+      render();
+    });
+
+    shadow.querySelectorAll('.tab').forEach((tabBtn) => {
+      tabBtn.addEventListener('click', () => {
+        config.hud.tab = tabBtn.dataset.tab;
+        ctx.saveConfig();
+        render();
+      });
+    });
+
+    // ABA 1: Grind & Centro
+    q('#tog-center-rec').addEventListener('click', () => toggleBool(config.centerRecovery, 'enabled'));
+    q('#tog-center-fallback').addEventListener('click', () => toggleBool(config.centerRecovery, 'smartFallbackOnWipes'));
+    q('#inp-center-wait').addEventListener('change', (e) => {
+      config.centerRecovery.idleWaitSec = Math.max(2, Math.min(60, Number(e.target.value) || 5));
+      ctx.saveConfig();
+      render();
+    });
+    q('#inp-center-wipes').addEventListener('change', (e) => {
+      config.centerRecovery.maxWipes = Math.max(1, Math.min(10, Number(e.target.value) || 2));
+      ctx.saveConfig();
+      render();
+    });
+    q('#btn-recover-now').addEventListener('click', () => {
+      state.manualCenterHold = false;
+      if (state.bridge?.queue?.active) {
+        ctx.sendBridgeCmd({ cmd: 'queue.cancel' });
+        return;
+      }
+      const atCenter = Boolean(state.bridge?.noCentro) || dom.isAtPokemonCenter() || dom.isTeamAllDead();
+      if (!atCenter && state.bridge?.socketReady) {
+        const returnSlug =
+          state.bridge.huntSlug ||
+          state.bridge.lastActiveHuntSlug ||
+          state.lastHunt?.slug ||
+          null;
+        ctx.sendBridgeCmd({ cmd: 'healTrip.start', slug: returnSlug });
+        ctx.setNote('⏳ Na fila: aguardando sair de combate p/ ir ao Centro, curar e voltar...');
+        return;
+      }
+      void tickCenterRecovery(ctx, { immediate: true });
+    });
+
+    q('#btn-best-xp').addEventListener('click', () => void goQuickBestXpHunt(ctx));
+    q('#btn-bench-xp').addEventListener('click', () => void benchmarkBestXpHunt(ctx));
+    q('#sel-focus-mode').addEventListener('change', (e) => {
+      config.grind.focusMode = e.target.value;
+      ctx.saveConfig();
+      render();
+    });
+    q('#inp-lv-margin').addEventListener('change', (e) => {
+      config.grind.maxLevelAbovePoke = Math.max(-10, Math.min(15, Number(e.target.value) || 0));
+      ctx.saveConfig();
+      render();
+    });
+    q('#tog-type-adv').addEventListener('click', () => toggleBool(config.grind, 'preferTypeAdvantage'));
+    q('#tog-auto-adv').addEventListener('click', () => toggleBool(config.grind, 'autoAdvanceOnLevel'));
+    q('#btn-go-manual-hunt').addEventListener('click', () => {
+      const sel = q('#sel-manual-hunt');
+      const slug = sel?.value || '';
+      if (!slug) {
+        ctx.setNote('Escolha uma rota no menu primeiro.');
+        return;
+      }
+      const label = sel.options[sel.selectedIndex]?.textContent || slug;
+      void goToRecommendedSlug(ctx, slug, label);
+    });
+    q('#rec-hunts-box').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-rec-slug]');
+      if (!btn) return;
+      void goToRecommendedSlug(ctx, btn.dataset.recSlug, btn.dataset.recLabel || '');
+    });
+
+    // ABA 2: Captura & Alvo
+    q('#tog-target-mode').addEventListener('click', () => {
+      config.capture.targetModeEnabled = !config.capture.targetModeEnabled;
+      if (config.capture.targetModeEnabled) state.manualCenterHold = false;
+      ctx.saveConfig();
+      render();
+    });
+    q('#inp-target-species').addEventListener('input', (e) => {
+      config.capture.targetSpecies = e.target.value;
+      ctx.saveConfig();
+      renderSummaryOnly();
+    });
+    q('#btn-use-current-hunt').addEventListener('click', () => {
+      const hunt = dom.getCurrentHunt();
+      if (hunt?.targetName) {
+        config.capture.targetSpecies = hunt.targetName;
+        config.capture.targetCapturedCount = 0;
+        config.capture.targetModeEnabled = true;
+        ctx.saveConfig();
+        ctx.setNote(`Alvo definido: ${hunt.targetName}`);
+        render();
+      } else {
+        ctx.setNote('Entre em uma hunt primeiro para copiar o Pokémon atual.');
+      }
+    });
+    q('#inp-target-goal').addEventListener('change', (e) => {
+      config.capture.targetGoalCount = Math.max(1, Math.min(999, Number(e.target.value) || 1));
+      ctx.saveConfig();
+      render();
+    });
+    q('#btn-reset-target').addEventListener('click', () => {
+      config.capture.targetCapturedCount = 0;
+      ctx.saveConfig();
+      ctx.setNote('Contador da meta de captura zerado.');
+      render();
+    });
+    q('#tog-target-only').addEventListener('click', () => toggleBool(config.capture, 'targetOnlyCatch'));
+    q('#sel-target-complete').addEventListener('change', (e) => {
+      config.capture.targetOnComplete = e.target.value;
+      ctx.saveConfig();
+    });
+    q('#tog-auto-catch').addEventListener('click', () => toggleBool(config.capture, 'autoCatchEnabled'));
+    q('#tog-shiny-guard').addEventListener('click', () => toggleBool(config.capture, 'shinyGuard'));
+    q('#sel-ball-pref').addEventListener('change', (e) => {
+      config.capture.ballPref = e.target.value;
+      ctx.saveConfig();
+    });
+
+    // ABA 3: Equipe
+    q('#team-list-box').addEventListener('click', (e) => {
+      const row = e.target.closest('[data-poke-idx]');
+      if (!row) return;
+      const idx = Number(row.dataset.pokeIdx);
+      const team = dom.getTeamPokemons();
+      const target = team[idx];
+      if (target && !target.isActive) {
+        const clickEl = dom.$('.pl-info', target.el) || target.el;
+        clickEl.click();
+        ctx.setNote(`Trocando para ${target.name}...`);
+      }
+    });
+    q('#sel-team-mode').addEventListener('change', (e) => {
+      config.team.rotationMode = e.target.value;
+      ctx.saveConfig();
+      render();
+    });
+    q('#inp-team-cap').addEventListener('change', (e) => {
+      config.team.targetLevelCap = Math.max(2, Number(e.target.value) || 25);
+      ctx.saveConfig();
+    });
+    q('#inp-rescue-hp').addEventListener('change', (e) => {
+      config.team.rescueHpPct = Math.max(15, Math.min(85, Number(e.target.value) || 45));
+      ctx.saveConfig();
+    });
+    q('#tog-auto-evolve').addEventListener('click', () => toggleBool(config.team, 'autoEvolve'));
+
+    // ABA 4: Extras
+    q('#tog-daily-pass').addEventListener('click', () => toggleBool(config.extras, 'autoDailyPass'));
+    q('#tog-free-prey').addEventListener('click', () => toggleBool(config.extras, 'autoFreePrey'));
+    q('#tog-eco-mode').addEventListener('click', () => {
+      config.extras.ecoMode = !config.extras.ecoMode;
+      applyEcoMode(doc, config.extras.ecoMode);
+      ctx.saveConfig();
+      render();
+    });
+    q('#tog-inline-badges').addEventListener('click', () => {
+      config.extras.showInlineBadges = !config.extras.showInlineBadges;
+      ctx.saveConfig();
+      ctx.syncOverlays?.();
+      render();
+    });
+    q('#btn-claim-now').addEventListener('click', async () => {
+      await tickDailyPass(ctx, true);
+      await tickFreePrey(ctx, true);
+    });
+    q('#btn-top-catch').addEventListener('click', () => void hopTopCatchRoute(ctx, true));
+    q('#inp-manual-queue').addEventListener('change', (e) => {
+      config.extras.manualQueueText = e.target.value;
+      ctx.saveConfig();
+    });
+    q('#btn-next-queue').addEventListener('click', () => {
+      config.extras.manualQueueText = q('#inp-manual-queue').value;
+      ctx.saveConfig();
+      void goNextManualQueueHunt(ctx);
+    });
+    q('#btn-clear-events').addEventListener('click', () => {
+      state.events = [];
+      render();
+    });
+  }
+
+  function setToggleVisual(sel, on) {
+    const el = shadow.querySelector(sel);
+    if (!el) return;
+    el.classList.toggle('on', Boolean(on));
+    const st = el.querySelector('.state');
+    if (st) st.textContent = on ? 'ON' : 'OFF';
+  }
+
+  function renderSummaryOnly() {
+    if (!shadow) return;
+    const poke = dom.getActivePokemon();
+    const hunt = dom.getCurrentHunt();
+    const atCenter = dom.isAtPokemonCenter();
+    const metrics = computeLiveMetrics(state.session);
+
+    // Dot status
+    let dotCls = 'dot';
+    if (config.paused) dotCls = 'dot paused';
+    else if (state.shinyOnScreen) dotCls = 'dot shiny';
+    else if (atCenter) dotCls = 'dot center';
+    refs.dot.className = dotCls;
+
+    refs.btnPause.textContent = config.paused ? '▶' : '⏸';
+    refs.btnPause.classList.toggle('pause-on', Boolean(config.paused));
+
+    if (poke) {
+      const typesLabel = poke.types.map((t) => TYPE_LABELS_PT[t] || t).join('/');
+      refs.sumPoke.textContent = `${poke.name} Nv ${poke.level}${typesLabel ? ` (${typesLabel})` : ''}`;
+      const hp = poke.hpPercent ?? 100;
+      refs.sumHpBar.style.width = `${Math.max(0, Math.min(100, hp))}%`;
+      refs.sumHpBar.classList.toggle('low', hp < 40);
+    } else {
+      refs.sumPoke.textContent = 'Aguardando login...';
+      refs.sumHpBar.style.width = '0%';
+    }
+
+    if (hunt) {
+      refs.sumLoc.textContent = `${hunt.targetName} · Nv ${hunt.targetLevel}`;
+      refs.sumLoc.className = 'sum-val';
+    } else if (atCenter) {
+      refs.sumLoc.textContent = '🏥 Centro Pokémon';
+      refs.sumLoc.className = 'sum-val center-tag';
+    } else {
+      refs.sumLoc.textContent = 'Fora de hunt';
+      refs.sumLoc.className = 'sum-val';
+    }
+
+    refs.sumXph.textContent = metrics.xpPerHour > 0 ? formatCompactPt(metrics.xpPerHour) : '—';
+    refs.sumKpm.textContent = metrics.killsPerMin > 0 ? String(metrics.killsPerMin) : '—';
+
+    if (config.capture.targetModeEnabled && config.capture.targetSpecies.trim()) {
+      refs.sumTargetRow.style.display = 'flex';
+      refs.sumTarget.textContent = `${config.capture.targetSpecies.trim()} (${config.capture.targetCapturedCount}/${config.capture.targetGoalCount})`;
+    } else {
+      refs.sumTargetRow.style.display = 'none';
+    }
+
+    refs.foot.textContent = state.lastNote || 'Monitorando interface do jogo';
+  }
+
+  function render() {
+    if (!shadow) return;
+    renderSummaryOnly();
+
+    const q = (sel) => shadow.querySelector(sel);
+    refs.panel.classList.toggle('min', Boolean(config.hud.minimized));
+    refs.btnMin.textContent = config.hud.minimized ? '+' : '−';
+
+    shadow.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.tab === config.hud.tab));
+    shadow.querySelectorAll('.pane').forEach((p) => p.classList.toggle('active', p.dataset.pane === config.hud.tab));
+
+    // Sync toggles & inputs (avoid overwriting focused inputs)
+    const setVal = (sel, val) => {
+      const el = q(sel);
+      if (el && shadow.activeElement !== el) el.value = String(val ?? '');
+    };
+
+    // Aba 1
+    setToggleVisual('#tog-center-rec', config.centerRecovery.enabled);
+    setToggleVisual('#tog-center-fallback', config.centerRecovery.smartFallbackOnWipes);
+    setVal('#inp-center-wait', config.centerRecovery.idleWaitSec);
+    setVal('#inp-center-wipes', config.centerRecovery.maxWipes);
+    q('#lbl-wipes').textContent = `${state.stats.centerReturns} retorno(s)`;
+    const bridgeLbl = q('#lbl-bridge-status');
+    if (bridgeLbl) {
+      if (state.bridge?.socketReady) {
+        bridgeLbl.textContent = '✓ Conectada';
+        bridgeLbl.style.color = '#86efac';
+      } else {
+        bridgeLbl.textContent = '⚠️ Dê F5 no jogo (1x)';
+        bridgeLbl.style.color = '#fcd34d';
+      }
+    }
+
+    const recBtn = q('#btn-recover-now');
+    if (recBtn) {
+      const qState = state.bridge?.queue;
+      const atCenter = Boolean(state.bridge?.noCentro) || dom.isAtPokemonCenter() || dom.isTeamAllDead();
+      if (qState?.active) {
+        recBtn.classList.add('warn');
+        if (qState.stage === 'waiting_combat') {
+          const secTxt = qState.combatLeftMs > 0 ? ` (${(qState.combatLeftMs / 1000).toFixed(1)}s)` : '...';
+          const actionLbl = qState.mode === 'switch_hunt' ? 'trocar rota' : 'sair de combate';
+          recBtn.textContent = `⏳ Na fila: ${actionLbl}${secTxt} · Cancelar`;
+        } else if (qState.stage === 'going_center') {
+          recBtn.textContent = '🏥 Indo ao Centro... (Cancelar)';
+        } else {
+          recBtn.textContent = qState.mode === 'switch_hunt' ? '🚀 Entrando na rota...' : '✨ Curando e voltando à hunt...';
+        }
+      } else {
+        recBtn.classList.remove('warn');
+        recBtn.textContent = atCenter
+          ? '⚡ Curar e Voltar p/ Hunt Agora'
+          : '🏥 Ir ao Centro, Curar e Voltar';
+      }
+    }
+
+    const dayType = dom.getSeasonalDayType();
+    q('#lbl-day-type').textContent = `Dia: ${dayType ? TYPE_LABELS_PT[dayType] || dayType : '—'}`;
+    setVal('#sel-focus-mode', config.grind.focusMode);
+    setVal('#inp-lv-margin', config.grind.maxLevelAbovePoke);
+    q('#lbl-step-val').textContent = String(config.grind.levelStep || 5);
+    setToggleVisual('#tog-type-adv', config.grind.preferTypeAdvantage);
+    setToggleVisual('#tog-auto-adv', config.grind.autoAdvanceOnLevel);
+
+    // Dropdown de Seleção Manual + Top 3 Recomendações Elementais
+    const recBox = q('#rec-hunts-box');
+    const manualSel = q('#sel-manual-hunt');
+    const poke = dom.getActivePokemon();
+    const trainerLv = dom.getTrainerInfo()?.level ?? poke?.level ?? 1;
+    const huntsList = state.bridge?.hunts || [];
+
+    if (manualSel && shadow.activeElement !== manualSel) {
+      const sig = `${trainerLv}|${poke?.name || ''}|${(poke?.types || []).join(',')}|${huntsList.length}|${getSpeciesCatalogSize()}|${state.bridge.huntSlug || ''}`;
+      if (sig !== lastManualHuntSig) {
+        lastManualHuntSig = sig;
+        if (huntsList.length === 0) {
+          manualSel.innerHTML = '<option value="">Dê F5 (1x) para carregar rotas</option>';
+        } else {
+          const allUnlocked = rankHuntsForPokemon(huntsList, poke || { level: trainerLv, types: [] }, {
+            trainerLevel: trainerLv,
+            unlockedSlugs: state.bridge.huntsLiberadas,
+            maxLevel: trainerLv,
+            focusMode: config.grind.focusMode,
+            preferTypeAdvantage: config.grind.preferTypeAdvantage,
+          }).sort((a, b) => b.nivel - a.nivel || b.offMult - a.offMult || a.nome.localeCompare(b.nome));
+
+          const prevVal = manualSel.value || state.bridge.huntSlug || '';
+          manualSel.innerHTML = allUnlocked
+            .map((h) => {
+              const typesTxt = h.defenderTypes.map((t) => TYPE_LABELS_PT[t] || t).join('/');
+              const multTxt = `${h.offMult}×`;
+              const selected = h.slug === prevVal ? ' selected' : '';
+              return `<option value="${escapeHtml(h.slug)}"${selected}>Nv ${h.nivel} · ${escapeHtml(h.nome)} (${multTxt}${typesTxt ? ` · ${escapeHtml(typesTxt)}` : ''})</option>`;
+            })
+            .join('');
+        }
+      }
+    }
+
+    if (recBox) {
+      if (!poke || huntsList.length === 0) {
+        recBox.innerHTML = '<div class="ev">Dê F5 (1x) ou entre em jogo para ver o Top 3 elemental.</div>';
+      } else {
+        const margin = config.grind.focusMode === 'seguro' ? 0 : config.grind.maxLevelAbovePoke;
+        const maxLv = Math.max(1, Math.min(trainerLv, poke.level + margin));
+        const top3 = rankHuntsForPokemon(huntsList, poke, {
+          trainerLevel: trainerLv,
+          unlockedSlugs: state.bridge.huntsLiberadas,
+          maxLevel: maxLv,
+          focusMode: config.grind.focusMode,
+          preferTypeAdvantage: config.grind.preferTypeAdvantage,
+        }).slice(0, 3);
+
+        if (top3.length === 0) {
+          recBox.innerHTML = '<div class="ev">Nenhuma rota liberada encontrada para este nível.</div>';
+        } else {
+          recBox.innerHTML = top3
+            .map((h, idx) => {
+              const multCls = h.offMult >= 2 ? 'mult-good' : h.offMult < 1 ? 'mult-bad' : 'mult-ok';
+              const defLabel = h.defenderTypes.map((t) => TYPE_LABELS_PT[t] || t).join('/');
+              const isHere = state.bridge.huntSlug === h.slug && !state.bridge.noCentro;
+              return `
+                <div class="rec-item">
+                  <div class="rec-info">
+                    <span class="rec-name">#${idx + 1} ${escapeHtml(h.nome)} (Nv ${h.nivel})</span>
+                    <span class="rec-sub"><span class="${multCls}">${h.offMult}× dano</span>${defLabel ? ` · ${escapeHtml(defLabel)}` : ''}</span>
+                  </div>
+                  <button class="btn sm ${isHere ? 'success' : 'primary'}" data-rec-slug="${escapeHtml(h.slug)}" data-rec-label="${escapeHtml(h.nome)} (Nv ${h.nivel})">${isHere ? 'Aqui' : 'Ir'}</button>
+                </div>`;
+            })
+            .join('');
+        }
+      }
+    }
+
+    // Aba 2
+    setToggleVisual('#tog-target-mode', config.capture.targetModeEnabled);
+    setVal('#inp-target-species', config.capture.targetSpecies);
+    setVal('#inp-target-goal', config.capture.targetGoalCount);
+    q('#lbl-target-prog').textContent = `${config.capture.targetCapturedCount} / ${config.capture.targetGoalCount}`;
+    setToggleVisual('#tog-target-only', config.capture.targetOnlyCatch);
+    setVal('#sel-target-complete', config.capture.targetOnComplete);
+    setToggleVisual('#tog-auto-catch', config.capture.autoCatchEnabled);
+    setToggleVisual('#tog-shiny-guard', config.capture.shinyGuard);
+    setVal('#sel-ball-pref', config.capture.ballPref);
+    q('#lbl-catches').textContent = `${state.stats.captures} captura(s)`;
+
+    // Aba 3: Equipe com Rank de IV / Nota / Comparação com Box
+    const team = dom.getTeamPokemons();
+    const bridgeTeam = state.bridge?.teamDetails || [];
+    const boxBestMap = state.bridge?.boxBestBySpecies || {};
+    q('#lbl-team-count').textContent = `${team.length} no time`;
+    const teamBox = q('#team-list-box');
+    if (team.length === 0) {
+      teamBox.innerHTML = '<div class="ev">Nenhum Pokémon visível na barra lateral.</div>';
+    } else {
+      teamBox.innerHTML = team
+        .map((p, i) => {
+          const detail =
+            bridgeTeam.find((b) => String(b.id) === String(p.id)) ||
+            bridgeTeam[i] ||
+            null;
+          const rated = detail ? ratePokemonStats(detail) : null;
+          const boxTip =
+            detail && detail.speciesId != null
+              ? compareWithBoxBest(detail, boxBestMap[String(detail.speciesId)])
+              : null;
+
+          const badgeHtml = rated
+            ? `<span class="rank-badge ${escapeHtml(rated.tierClass)}" title="${escapeHtml(rated.verdict)}">Rank ${escapeHtml(rated.rank)}</span>`
+            : '';
+
+          const metaParts = [];
+          if (rated?.ivTotal != null) metaParts.push(`IV ${rated.ivTotal}/186 (${rated.ivPct}%)`);
+          if (rated?.potencia != null) metaParts.push(`P${rated.potencia}`);
+          if (rated?.qualidade != null) metaParts.push(`Q ${rated.qualidade.toFixed(2).replace('.', ',')}`);
+          if (rated?.nota != null) metaParts.push(`Nota ${rated.nota.toFixed(2).replace('.', ',')}`);
+
+          const ivsLine = rated?.breakdown
+            ? `<div class="team-ivs">HP ${rated.breakdown.hp} · Atk ${rated.breakdown.atk} · Def ${rated.breakdown.def} · SpA ${rated.breakdown.spAtk} · SpD ${rated.breakdown.spDef} · Spe ${rated.breakdown.speed}</div>`
+            : '';
+
+          const metaLine = metaParts.length
+            ? `<div class="team-meta">${escapeHtml(metaParts.join(' · '))}</div>`
+            : '<div class="team-meta">Dê F5 (1x) para ler IVs e calcular Rank</div>';
+
+          const verdictLine = rated?.score != null ? `<div class="team-verdict">${escapeHtml(rated.verdict)}</div>` : '';
+          const boxLine = boxTip ? `<div class="team-box-tip">${escapeHtml(boxTip.text)}</div>` : '';
+
+          return `
+          <div class="team-item ${p.isActive ? 'active' : ''}" data-poke-idx="${i}">
+            <div class="team-top">
+              <span class="team-left">${p.isActive ? '⚔️ ' : ''}${escapeHtml(p.name)} <b>Nv ${p.level}</b> ${badgeHtml}</span>
+              <span class="team-hp ${p.hpPercent < 40 ? 'low' : ''}">${p.hpPercent}% HP</span>
+            </div>
+            ${metaLine}
+            ${ivsLine}
+            ${verdictLine}
+            ${boxLine}
+          </div>`;
+        })
+        .join('');
+    }
+    setVal('#sel-team-mode', config.team.rotationMode);
+    setVal('#inp-team-cap', config.team.targetLevelCap);
+    setVal('#inp-rescue-hp', config.team.rescueHpPct);
+    setToggleVisual('#tog-auto-evolve', config.team.autoEvolve);
+
+    // Aba 4
+    setToggleVisual('#tog-daily-pass', config.extras.autoDailyPass);
+    setToggleVisual('#tog-free-prey', config.extras.autoFreePrey);
+    setToggleVisual('#tog-eco-mode', config.extras.ecoMode);
+    setToggleVisual('#tog-inline-badges', config.extras.showInlineBadges !== false);
+    setVal('#inp-manual-queue', config.extras.manualQueueText);
+
+    const evBox = q('#events-box');
+    if (state.events.length === 0) {
+      evBox.innerHTML = '<div class="ev">Nenhum evento registrado ainda.</div>';
+    } else {
+      evBox.innerHTML = state.events
+        .slice(0, 25)
+        .map((ev) => `<div class="ev ${escapeHtml(ev.tone)}">[${escapeHtml(ev.time)}] ${escapeHtml(ev.text)}</div>`)
+        .join('');
+    }
+  }
+
+  function mount() {
+    doc.getElementById(HUD_HOST_ID)?.remove();
+    hostEl = doc.createElement('div');
+    hostEl.id = HUD_HOST_ID;
+    hostEl.style.left = `${Math.max(4, config.hud.left)}px`;
+    hostEl.style.top = `${Math.max(4, config.hud.top)}px`;
+
+    shadow = hostEl.attachShadow({ mode: 'open' });
+    shadow.innerHTML = buildTemplate();
+    doc.body.appendChild(hostEl);
+
+    panelEl = shadow.querySelector('#pih-panel');
+    bindEvents();
+    applyEcoMode(doc, config.extras.ecoMode);
+    render();
+  }
+
+  function resetPosition() {
+    config.hud.left = 16;
+    config.hud.top = 64;
+    config.hud.minimized = false;
+    ctx.saveConfig();
+    if (hostEl) {
+      hostEl.style.left = '16px';
+      hostEl.style.top = '64px';
+    }
+    render();
+  }
+
+  function unmount() {
+    hostEl?.remove();
+    hostEl = null;
+    shadow = null;
+    panelEl = null;
+  }
+
+  return { mount, render, resetPosition, unmount };
+}
+
+// --- src/content-main.js ---
+function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.document) {
+  if (!win || !doc || win.top !== win) return null;
+
+  if (win.__pihCompanionInstance && typeof win.__pihCompanionInstance.stop === 'function') {
+    win.__pihCompanionInstance.stop();
+  }
+
+  const storage = createStorage(win);
+  const config = storage.loadConfig();
+  const savedLastHunt = storage.getJson(STORAGE_KEYS.LAST_HUNT, null);
+
+  const state = {
+    alive: true,
+    modalLock: null,
+    lastNote: 'Iniciado — monitorando jogo',
+    wasInHunt: false,
+    centerDetectedAt: null,
+    manualCenterHold: false,
+    wipeTimestamps: [],
+    lastHunt: savedLastHunt?.hunt || null,
+    lastMarkerMeta: savedLastHunt?.meta || null,
+    lastAreaSwitchAt: 0,
+    lastAdvancePokeLevel: null,
+    lastAutoAdvanceAt: 0,
+    session: null,
+    shinyOnScreen: false,
+    notifiedShinies: new Set(),
+    throwPending: false,
+    throwTimer: null,
+    lastThrowAt: 0,
+    lastThrownSpecies: '',
+    lastThrownAt: 0,
+    lastPanelCaptures: null,
+    lastLogCaptureAt: 0,
+    lastBridgeCaptureAt: 0,
+    lastTargetCaptureTs: 0,
+    lastTargetCaptureName: '',
+    observedCaidosNode: null,
+    caidosObserver: null,
+    observedLogNode: null,
+    logObserver: null,
+    lastTeamSwapAt: 0,
+    nextEvolveCheckAt: 0,
+    lastPreyCheckAt: 0,
+    visitedTopCatch: [],
+    queueIndex: 0,
+    events: [],
+    timers: [],
+    bridge: {
+      socketReady: false,
+      hasState: false,
+      level: null,
+      huntSlug: null,
+      lastActiveHuntSlug: savedLastHunt?.hunt?.slug || null,
+      noCentro: false,
+      centroLivreEm: 0,
+      huntsLiberadas: [],
+      hunts: [],
+      teamCount: 0,
+      teamAllDead: false,
+      teamNeedsHeal: false,
+      teamDetails: [],
+      boxBestBySpecies: {},
+      combatLeftMs: 0,
+      queue: null,
+    },
+    stats: {
+      wipes: 0,
+      centerReturns: 0,
+      captures: 0,
+      ballsThrown: 0,
+      shiniesSeen: 0,
+      teamSwaps: 0,
+      evolutions: 0,
+    },
+  };
+
+  const dom = createDomHelpers(doc, win, () => state.bridge);
+  let hud = null;
+
+  const sendBridgeCmd = (payload) => {
+    try {
+      doc.dispatchEvent(new CustomEvent('__pih_cmd', { detail: JSON.stringify(payload) }));
+    } catch {
+      // ignore
+    }
+  };
+
+  const ctx = {
+    config,
+    state,
+    dom,
+    storage,
+    sendBridgeCmd,
+    isAlive: () => state.alive,
+    saveConfig: () => storage.saveConfig(config),
+    setNote: (msg) => {
+      state.lastNote = msg;
+      hud?.render();
+    },
+    pushEvent: (tone, text) => {
+      const time = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      state.events.unshift({ tone, text, time });
+      if (state.events.length > 40) state.events.length = 40;
+      hud?.render();
+    },
+    rememberLastHunt: (hunt, meta = null) => {
+      if (!hunt) return;
+      const slug = hunt.slug || state.bridge.lastActiveHuntSlug || state.lastHunt?.slug || null;
+      state.lastHunt = { ...hunt, slug };
+      if (slug) state.bridge.lastActiveHuntSlug = slug;
+      if (meta) state.lastMarkerMeta = meta;
+      storage.setJson(STORAGE_KEYS.LAST_HUNT, {
+        hunt: state.lastHunt,
+        meta: state.lastMarkerMeta,
+        updatedAt: Date.now(),
+      });
+    },
+    withModalLock: async (label, fn, { force = false } = {}) => {
+      if (!state.alive || (config.paused && !force)) return null;
+      if (!force && dom.isInSpecialArena()) return null;
+      if (!force && config.capture.shinyGuard && state.shinyOnScreen) return null;
+      if (state.modalLock) return null;
+
+      state.modalLock = label;
+      ctx.setNote(`${label}...`);
+      try {
+        return await fn();
+      } finally {
+        state.modalLock = null;
+        hud?.render();
+      }
+    },
+    renderHud: () => {
+      hud?.render();
+      syncGameOverlays(ctx);
+    },
+    syncOverlays: () => syncGameOverlays(ctx),
+  };
+
+  let reactiveRecoveryTimer = null;
+  const scheduleReactiveRecovery = () => {
+    if (reactiveRecoveryTimer || !state.alive || config.paused || !config.centerRecovery.enabled) return;
+    const waitMs = Math.max(2, Number(config.centerRecovery.idleWaitSec) || 5) * 1000 + 250;
+    reactiveRecoveryTimer = setTimeout(() => {
+      reactiveRecoveryTimer = null;
+      if (state.alive && !config.paused && config.centerRecovery.enabled) {
+        void tickCenterRecovery(ctx);
+      }
+    }, waitMs);
+  };
+
+  // Escuta atualizações em tempo real vindas da ponte MAIN (`page-bridge.js`)
+  const onBridgeState = (ev) => {
+    if (!state.alive) return;
+    let data;
+    try {
+      data = typeof ev.detail === 'string' ? JSON.parse(ev.detail) : ev.detail;
+    } catch {
+      return;
+    }
+    if (!data || typeof data !== 'object') return;
+
+    const prevNoCentro = state.bridge.noCentro;
+    state.bridge.socketReady = Boolean(data.socketReady);
+    if (data.hasState) state.bridge.hasState = true;
+    if (data.level != null) state.bridge.level = data.level;
+    if ('huntSlug' in data) state.bridge.huntSlug = data.huntSlug;
+    if (data.lastActiveHuntSlug) {
+      state.bridge.lastActiveHuntSlug = data.lastActiveHuntSlug;
+    }
+    if ('noCentro' in data) state.bridge.noCentro = Boolean(data.noCentro);
+    if ('inSpecial' in data) state.bridge.inSpecial = Boolean(data.inSpecial);
+    if (data.centroLivreEm != null) state.bridge.centroLivreEm = Number(data.centroLivreEm) || 0;
+    if (Array.isArray(data.huntsLiberadas)) state.bridge.huntsLiberadas = data.huntsLiberadas;
+    if (Array.isArray(data.hunts) && data.hunts.length > 0) state.bridge.hunts = data.hunts;
+    if (data.teamCount != null) state.bridge.teamCount = data.teamCount;
+    if ('teamAllDead' in data) state.bridge.teamAllDead = Boolean(data.teamAllDead);
+    if ('teamNeedsHeal' in data) state.bridge.teamNeedsHeal = Boolean(data.teamNeedsHeal);
+    if (Array.isArray(data.teamDetails)) state.bridge.teamDetails = data.teamDetails;
+    if (data.boxBestBySpecies && typeof data.boxBestBySpecies === 'object') {
+      state.bridge.boxBestBySpecies = data.boxBestBySpecies;
+    }
+    if (data.combatLeftMs != null) state.bridge.combatLeftMs = Number(data.combatLeftMs) || 0;
+    if ('queue' in data) state.bridge.queue = data.queue || null;
+
+    if (state.bridge.queue?.active) {
+      if (state.bridge.queue.stage === 'waiting_combat') {
+        const s = state.bridge.queue.combatLeftMs > 0 ? ` (${(state.bridge.queue.combatLeftMs / 1000).toFixed(1)}s)` : '';
+        const dest = state.bridge.queue.mode === 'switch_hunt' ? 'trocar de rota' : 'ir ao Centro';
+        state.lastNote = `⏳ Na fila: aguardando sair de combate${s} p/ ${dest}...`;
+      } else if (state.bridge.queue.stage === 'going_center') {
+        state.lastNote = '🏥 Fora de combate! Indo ao Centro Pokémon...';
+      } else if (state.bridge.queue.stage === 'healing' || state.bridge.queue.stage === 'returning') {
+        state.lastNote =
+          state.bridge.queue.mode === 'switch_hunt'
+            ? '🚀 Entrando na rota selecionada...'
+            : '✨ Curando equipe no Centro e retornando à hunt...';
+      }
+      hud?.render();
+      return;
+    }
+
+    if (state.bridge.noCentro) {
+      state.shinyOnScreen = false;
+      if (!prevNoCentro) {
+        if (!state.centerDetectedAt) state.centerDetectedAt = Date.now();
+        scheduleReactiveRecovery();
+      }
+    } else if (state.bridge.huntSlug) {
+      state.wasInHunt = true;
+      state.centerDetectedAt = null;
+      const cat = state.bridge.hunts.find((h) => h.slug === state.bridge.huntSlug);
+      ctx.rememberLastHunt(
+        {
+          key: cat ? `${cat.nome} · nível ${cat.nivel}` : state.bridge.huntSlug,
+          slug: state.bridge.huntSlug,
+          targetName: cat?.nome || state.lastHunt?.targetName || state.bridge.huntSlug,
+          targetLevel: cat?.nivel || state.lastHunt?.targetLevel || 1,
+        },
+        state.lastMarkerMeta
+      );
+    }
+
+    hud?.render();
+    syncGameOverlays(ctx);
+  };
+
+  const onBridgeBattleEv = (ev) => {
+    if (!state.alive) return;
+    let data;
+    try {
+      data = typeof ev.detail === 'string' ? JSON.parse(ev.detail) : ev.detail;
+    } catch {
+      return;
+    }
+    if (!data || !data.kind) return;
+
+    if (data.kind === 'centro') {
+      state.bridge.hasState = true;
+      state.bridge.noCentro = true;
+      state.shinyOnScreen = false;
+      // Só contabiliza morte/wipe se o servidor informou motivo === 'morte' (idas manuais/fila não contam como morte!)
+      if (data.motivo === 'morte') {
+        state.wasInHunt = false;
+        state.stats.wipes++;
+        state.wipeTimestamps.push(Date.now());
+        if (!state.centerDetectedAt) state.centerDetectedAt = Date.now();
+        ctx.pushEvent('warn', '🏥 Equipe derrotada — preparando cura no Centro Pokémon...');
+      } else if (!state.bridge.queue?.active) {
+        if (!state.centerDetectedAt) state.centerDetectedAt = Date.now();
+      }
+      if (!state.bridge.queue?.active) {
+        scheduleReactiveRecovery();
+      }
+      hud?.render();
+    } else if (data.kind === 'healTripDone') {
+      state.centerDetectedAt = null;
+      state.stats.centerReturns++;
+      ctx.pushEvent('ok', '🏥 Fila concluída: equipe curada no Centro e de volta à hunt!');
+      ctx.setNote('Equipe 100% curada e de volta ao combate!');
+    } else if (data.kind === 'huntSwitchDone') {
+      state.centerDetectedAt = null;
+      const cat = state.bridge.hunts.find((h) => h.slug === data.slug);
+      const nome = cat ? `${cat.nome} (Nv ${cat.nivel})` : data.slug;
+      ctx.pushEvent('ok', `🗺️ Rota alterada para: ${nome}`);
+      ctx.setNote(`Farmando em ${nome}`);
+    } else if (data.kind === 'goCenterDone') {
+      state.centerDetectedAt = null;
+      ctx.pushEvent('ok', '🏥 Chegou ao Centro Pokémon e curou a equipe!');
+      ctx.setNote('Parado no Centro Pokémon com HP cheio.');
+    } else if (data.kind === 'healedNeedDomReturn') {
+      void tickCenterRecovery(ctx, { immediate: true });
+    } else if (data.kind === 'queueCancelled') {
+      ctx.setNote('Fila de ida ao Centro cancelada.');
+    } else if (data.kind === 'queueExpired') {
+      ctx.pushEvent('warn', '⏳ Fila de ida ao Centro expirou (combate contínuo > 90s).');
+      ctx.setNote('Fila expirou — tente novamente.');
+    } else if (data.kind === 'semItens') {
+      ctx.pushEvent('warn', '⚠️ Auto-hunt nativo parou por falta de itens — assumindo controle...');
+    } else if (data.kind === 'hunt' && data.slug) {
+      state.bridge.noCentro = false;
+      state.bridge.huntSlug = data.slug;
+      state.bridge.lastActiveHuntSlug = data.slug;
+      state.wasInHunt = true;
+      state.centerDetectedAt = null;
+      const cat = state.bridge.hunts.find((h) => h.slug === data.slug);
+      ctx.rememberLastHunt(
+        {
+          key: `${data.nome || cat?.nome || data.slug} · nível ${cat?.nivel || 1}`,
+          slug: data.slug,
+          targetName: data.nome || cat?.nome || data.slug,
+          targetLevel: cat?.nivel || 1,
+        },
+        state.lastMarkerMeta
+      );
+      hud?.render();
+    } else if (data.kind === 'capturado' && data.species) {
+      state.lastBridgeCaptureAt = Date.now();
+      state.stats.captures++;
+      if (data.shiny) {
+        ctx.pushEvent('shiny', `✨ SHINY CAPTURADO: ${data.species} (Nv ${data.level})!`);
+      }
+      void handleTargetCaptured(ctx, data.species);
+    }
+  };
+
+  doc.addEventListener('__pih_state', onBridgeState);
+  doc.addEventListener('__pih_battle_ev', onBridgeBattleEv);
+
+  hud = createHudController(ctx);
+  hud.mount();
+
+  // Sincroniza estado inicial com a ponte da página e carrega tipos das espécies para o recomendador de hunts
+  sendBridgeCmd({ cmd: 'ping' });
+  void loadSpeciesTypeCatalog().then(() => {
+    hud?.render();
+    syncGameOverlays(ctx);
+  });
+
+  const snap = dom.readSessionPanel();
+  if (snap) state.lastPanelCaptures = snap.capturas;
+  const currentHunt = dom.getCurrentHunt();
+  if (currentHunt) {
+    state.wasInHunt = true;
+    ctx.rememberLastHunt(currentHunt, state.lastMarkerMeta);
+  }
+  ensureCaptureObservers(ctx);
+  tickTelemetry(ctx);
+
+  const checkGameVersionBanner = () => {
+    const banner = dom.$(SEL.versionWarning);
+    if (banner && dom.isVisible(banner) && !config.paused) {
+      ctx.setNote('⚠️ Nova versão do jogo detectada — recarregue a página!');
+    }
+  };
+
+  // Loop rápido (1.8s): telemetria, observadores, cura & retorno do Centro Pokémon
+  state.timers.push(
+    setInterval(() => {
+      if (!state.alive) return;
+      try {
+        if (!state.bridge.socketReady) sendBridgeCmd({ cmd: 'ping' });
+        ensureCaptureObservers(ctx);
+        tickTelemetry(ctx);
+        checkGameVersionBanner();
+        void tickCenterRecovery(ctx);
+        hud.render();
+        syncGameOverlays(ctx);
+      } catch (err) {
+        console.warn('[PokeIdle Companion] tick error:', err);
+      }
+    }, 1800)
+  );
+
+  // Loop médio (5s): rotação de equipe e evolução
+  state.timers.push(
+    setInterval(() => {
+      if (!state.alive) return;
+      tickTeamRotation(ctx);
+      void tickAutoEvolve(ctx);
+    }, 5000)
+  );
+
+  // Loop lento (15s): progressão automática de rota por nível e bônus diários grátis
+  state.timers.push(
+    setInterval(() => {
+      if (!state.alive) return;
+      void tickAutoAdvanceHunt(ctx);
+      void tickDailyPass(ctx, false);
+      void tickFreePrey(ctx, false);
+    }, 15000)
+  );
+
+  const getStatusSnapshot = () => {
+    const poke = dom.getActivePokemon();
+    const hunt = dom.getCurrentHunt();
+    const metrics = computeLiveMetrics(state.session);
+    return {
+      paused: config.paused,
+      lastNote: state.lastNote,
+      pokemon: poke ? `${poke.name} Nv ${poke.level} (${poke.hpPercent ?? 100}% HP)` : 'Aguardando...',
+      location: hunt
+        ? `${hunt.targetName} · Nv ${hunt.targetLevel}`
+        : dom.isAtPokemonCenter()
+        ? '🏥 Centro Pokémon'
+        : 'Fora de hunt',
+      xpPerHour: metrics.xpPerHour > 0 ? formatCompactPt(metrics.xpPerHour) : '—',
+      targetSummary:
+        config.capture.targetModeEnabled && config.capture.targetSpecies.trim()
+          ? `${config.capture.targetSpecies.trim()} (${config.capture.targetCapturedCount}/${config.capture.targetGoalCount})`
+          : 'Desligado',
+    };
+  };
+
+  if (globalThis.chrome?.runtime?.onMessage) {
+    globalThis.chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+      if (!msg || typeof msg !== 'object') return false;
+      if (msg.type === 'PIH_GET_STATUS') {
+        sendResponse(getStatusSnapshot());
+        return true;
+      }
+      if (msg.type === 'PIH_TOGGLE_PAUSE') {
+        config.paused = !config.paused;
+        ctx.saveConfig();
+        ctx.setNote(config.paused ? 'Pausado via popup.' : 'Retomado via popup!');
+        sendResponse(getStatusSnapshot());
+        return true;
+      }
+      if (msg.type === 'PIH_RESET_HUD') {
+        hud.resetPosition();
+        sendResponse(getStatusSnapshot());
+        return true;
+      }
+      return false;
+    });
+  }
+
+  const stop = () => {
+    state.alive = false;
+    if (reactiveRecoveryTimer) clearTimeout(reactiveRecoveryTimer);
+    doc.removeEventListener('__pih_state', onBridgeState);
+    doc.removeEventListener('__pih_battle_ev', onBridgeBattleEv);
+    if (state.throwTimer) clearTimeout(state.throwTimer);
+    state.timers.forEach(clearInterval);
+    state.timers = [];
+    state.caidosObserver?.disconnect();
+    state.logObserver?.disconnect();
+    applyEcoMode(doc, false);
+    clearGameOverlays(doc);
+    hud?.unmount();
+  };
+
+  const api = { ctx, stop, getStatusSnapshot };
+  win.__pihCompanionInstance = api;
+  return api;
+}
+
+if (typeof window !== 'undefined' && typeof document !== 'undefined' && !globalThis.__PIH_TEST_ENV__) {
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => bootPokeIdleCompanion(window, document), { once: true });
+  } else {
+    bootPokeIdleCompanion(window, document);
+  }
+}
+})();
+
+}, { once: true });

@@ -1,0 +1,884 @@
+import { HUD_HOST_ID, TYPE_LABELS_PT } from '../core/constants.js';
+import { formatCompactPt, escapeHtml } from '../core/utils.js';
+import { HUD_CSS } from './hud-styles.js';
+import { computeLiveMetrics, goQuickBestXpHunt, benchmarkBestXpHunt, goToRecommendedSlug } from '../modules/xp-grind.js';
+import { rankHuntsForPokemon, getSpeciesCatalogSize } from '../modules/hunt-advisor.js';
+import { ratePokemonStats, compareWithBoxBest } from '../modules/pokemon-rater.js';
+import { applyEcoMode, tickDailyPass, tickFreePrey, hopTopCatchRoute, goNextManualQueueHunt } from '../modules/extras-qol.js';
+import { tickCenterRecovery } from '../modules/center-recovery.js';
+
+export function createHudController(ctx) {
+  const { config, state, dom } = ctx;
+  const doc = dom.doc;
+  const win = dom.win;
+
+  let hostEl = null;
+  let shadow = null;
+  let panelEl = null;
+  let lastManualHuntSig = '';
+  const refs = {};
+
+  const toggleBool = (obj, key) => {
+    obj[key] = !obj[key];
+    ctx.saveConfig();
+    render();
+  };
+
+  function buildTemplate() {
+    return `
+      <style>${HUD_CSS}</style>
+      <div class="panel ${config.hud.minimized ? 'min' : ''}" id="pih-panel">
+        <div class="head" id="pih-drag">
+          <div class="brand">
+            <span class="dot" id="pih-dot"></span>
+            <span>PokeIdle Companion</span>
+          </div>
+          <div class="head-btns">
+            <button class="icon-btn" id="btn-pause" title="Pausar / Retomar">${config.paused ? '▶' : '⏸'}</button>
+            <button class="icon-btn" id="btn-min" title="Minimizar / Expandir">${config.hud.minimized ? '+' : '−'}</button>
+          </div>
+        </div>
+
+        <div class="summary-bar">
+          <div class="sum-item wide">
+            <span class="sum-lbl">Pokémon</span>
+            <span class="sum-val" id="sum-poke">—</span>
+          </div>
+          <div class="hp-mini"><div class="hp-mini-fill" id="sum-hp-bar" style="width:100%"></div></div>
+          <div class="sum-item wide">
+            <span class="sum-lbl">Local</span>
+            <span class="sum-val" id="sum-loc">—</span>
+          </div>
+          <div class="sum-item">
+            <span class="sum-lbl">XP/h</span>
+            <span class="sum-val" id="sum-xph">—</span>
+          </div>
+          <div class="sum-item">
+            <span class="sum-lbl">Abates/m</span>
+            <span class="sum-val" id="sum-kpm">—</span>
+          </div>
+          <div class="sum-item wide" id="sum-target-row" style="display:none">
+            <span class="sum-lbl">🎯 Alvo</span>
+            <span class="sum-val target-tag" id="sum-target">—</span>
+          </div>
+        </div>
+
+        <div class="tabs">
+          <button class="tab" data-tab="grind">⚔️ Grind</button>
+          <button class="tab" data-tab="capture">🎯 Captura</button>
+          <button class="tab" data-tab="team">🐾 Equipe</button>
+          <button class="tab" data-tab="extras">⚙️ Extras</button>
+        </div>
+
+        <div class="body">
+          <!-- ABA 1: GRIND & CENTRO -->
+          <div class="pane" data-pane="grind">
+            <div class="card">
+              <div class="card-title">
+                <span>🏥 Centro Pokémon (Anti-Parada)</span>
+                <span id="lbl-wipes">0 retornos</span>
+              </div>
+              <div class="row" style="font-size:10.5px;color:#94a3b8;">
+                <span>Conexão Enfermeira:</span>
+                <b id="lbl-bridge-status" style="color:#fcd34d;">Sincronizando...</b>
+              </div>
+              <div class="tog" id="tog-center-rec">
+                <span>Voltar para a hunt após wipe</span>
+                <span class="state"></span>
+              </div>
+              <div class="tog" id="tog-center-fallback">
+                <span>Recuar p/ rota fraca se morrer repetido</span>
+                <span class="state"></span>
+              </div>
+              <div class="grid2">
+                <div class="field">
+                  <label>Espera no Centro (s)</label>
+                  <input type="number" id="inp-center-wait" min="2" max="60" />
+                </div>
+                <div class="field">
+                  <label>Mortes p/ recuar</label>
+                  <input type="number" id="inp-center-wipes" min="1" max="10" />
+                </div>
+              </div>
+              <button class="btn sm" id="btn-recover-now">🏥 Forçar Retorno do Centro Agora</button>
+            </div>
+
+            <div class="card">
+              <div class="card-title">
+                <span>⚡ Grind de XP & Rotas</span>
+                <span id="lbl-day-type">Dia: —</span>
+              </div>
+              <div class="grid2">
+                <button class="btn primary" id="btn-best-xp">🚀 Melhor Hunt XP</button>
+                <button class="btn" id="btn-bench-xp">📊 Testar Top 3</button>
+              </div>
+              <div class="grid2">
+                <div class="field">
+                  <label>Foco da Rota</label>
+                  <select id="sel-focus-mode">
+                    <option value="xp">Máximo XP</option>
+                    <option value="seguro">100% Seguro</option>
+                    <option value="equilibrado">XP + Ouro</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label>Margem Nível (+)</label>
+                  <input type="number" id="inp-lv-margin" min="-10" max="15" />
+                </div>
+              </div>
+              <div class="tog" id="tog-type-adv">
+                <span>Priorizar Vantagem Elemental</span>
+                <span class="state"></span>
+              </div>
+              <div class="tog" id="tog-auto-adv">
+                <span>Avançar rota a cada +<b id="lbl-step-val">5</b> níveis</span>
+                <span class="state"></span>
+              </div>
+              <div class="field" style="margin-top:2px">
+                <label>🗺️ Selecionar Rota Manualmente (liberadas)</label>
+                <div class="row">
+                  <select id="sel-manual-hunt">
+                    <option value="">Carregando rotas...</option>
+                  </select>
+                  <button class="btn sm primary" id="btn-go-manual-hunt" style="flex-shrink:0">Ir</button>
+                </div>
+              </div>
+              <div class="field" style="margin-top:2px">
+                <label>🎯 Top 3 Hunts p/ seu Pokémon (por Vantagem + XP)</label>
+                <div class="rec-list" id="rec-hunts-box">
+                  <div class="ev">Carregando recomendações...</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- ABA 2: CAPTURA & ALVO -->
+          <div class="pane" data-pane="capture">
+            <div class="card highlight">
+              <div class="card-title">
+                <span>🎯 Caçar Pokémon e Parar</span>
+                <span id="lbl-target-prog">0 / 1</span>
+              </div>
+              <div class="tog" id="tog-target-mode">
+                <span>Ativar Captura por Meta</span>
+                <span class="state"></span>
+              </div>
+              <div class="field">
+                <label>Nome do(s) Pokémon (ex: Abra, Pikachu)</label>
+                <div class="row">
+                  <input type="text" id="inp-target-species" placeholder="Digite a espécie..." />
+                  <button class="btn sm" id="btn-use-current-hunt" title="Preencher com o Pokémon da hunt atual">Atual</button>
+                </div>
+              </div>
+              <div class="grid2">
+                <div class="field">
+                  <label>Qtd. para capturar</label>
+                  <input type="number" id="inp-target-goal" min="1" max="999" />
+                </div>
+                <div class="field">
+                  <label>Progresso atual</label>
+                  <button class="btn sm" id="btn-reset-target" style="margin-top:2px">Zerar Contador</button>
+                </div>
+              </div>
+              <div class="tog" id="tog-target-only">
+                <span>Jogar bola APENAS no alvo (economizar)</span>
+                <span class="state"></span>
+              </div>
+              <div class="field">
+                <label>Ao concluir a captura:</label>
+                <select id="sel-target-complete">
+                  <option value="stop_capture">Parar captura e continuar no XP</option>
+                  <option value="pause_all">Pausar extensão + alerta sonoro</option>
+                  <option value="go_center">Voltar ao Centro Pokémon e parar</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-title">
+                <span>🔴 Captura Geral & Shinies</span>
+                <span id="lbl-catches">0 capturas</span>
+              </div>
+              <div class="tog" id="tog-auto-catch">
+                <span>Capturar Caídos Automaticamente</span>
+                <span class="state"></span>
+              </div>
+              <div class="tog" id="tog-shiny-guard">
+                <span>✨ Guardião de Shiny (Alerta + Melhor Bola)</span>
+                <span class="state"></span>
+              </div>
+              <div class="field">
+                <label>Pokébola Preferida (Normais)</label>
+                <select id="sel-ball-pref">
+                  <option value="auto">Automática (inteligente por nível)</option>
+                  <option value="poke">Poke Ball</option>
+                  <option value="great">Great Ball</option>
+                  <option value="super">Super Ball</option>
+                  <option value="ultra">Ultra Ball</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <!-- ABA 3: EQUIPE -->
+          <div class="pane" data-pane="team">
+            <div class="card">
+              <div class="card-title">
+                <span>🐾 Meus Pokémons (Clique p/ ativar)</span>
+                <span id="lbl-team-count">0</span>
+              </div>
+              <div class="team-list" id="team-list-box">
+                <div class="ev">Carregando equipe...</div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-title">
+                <span>🔄 Rotação & Evolução</span>
+              </div>
+              <div class="field">
+                <label>Modo de Treino da Equipe</label>
+                <select id="sel-team-mode">
+                  <option value="off">Desligado (manter atual)</option>
+                  <option value="equilibrar">Equilibrar Time (upa o mais fraco)</option>
+                  <option value="meta_nivel">Meta de Nível (upa até Nv X e troca)</option>
+                  <option value="sazonal">Tipo do Dia Sazonal (bônus diário)</option>
+                </select>
+              </div>
+              <div class="grid2">
+                <div class="field">
+                  <label>Meta de Nível (Nv)</label>
+                  <input type="number" id="inp-team-cap" min="2" max="50000" />
+                </div>
+                <div class="field">
+                  <label>Resgate se HP &lt; (%)</label>
+                  <input type="number" id="inp-rescue-hp" min="15" max="85" />
+                </div>
+              </div>
+              <div class="tog" id="tog-auto-evolve">
+                <span>Auto-Evoluir Seguro (sem Shiny Stone)</span>
+                <span class="state"></span>
+              </div>
+            </div>
+          </div>
+
+          <!-- ABA 4: EXTRAS / AVANÇADO -->
+          <div class="pane" data-pane="extras">
+            <div class="card">
+              <div class="card-title"><span>🎁 Bônus Diários & Desempenho</span></div>
+              <div class="tog" id="tog-daily-pass">
+                <span>Resgatar Passe Diário Grátis</span>
+                <span class="state"></span>
+              </div>
+              <div class="tog" id="tog-free-prey">
+                <span>Roletar Prey Grátis do Dia</span>
+                <span class="state"></span>
+              </div>
+              <div class="tog" id="tog-eco-mode">
+                <span>🍃 Modo Leve (reduzir animações CSS)</span>
+                <span class="state"></span>
+              </div>
+              <div class="tog" id="tog-inline-badges">
+                <span>🏷️ Mostrar Ranks na interface do jogo</span>
+                <span class="state"></span>
+              </div>
+              <div class="grid2">
+                <button class="btn sm" id="btn-claim-now">🎁 Checar Bônus</button>
+                <button class="btn sm" id="btn-top-catch">🗺️ Rota Top Catch</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-title"><span>📋 Fila /hunt Manual</span></div>
+              <textarea id="inp-manual-queue" placeholder="Ex: Kakuna Nv 10&#10;Geodude Nv 14"></textarea>
+              <button class="btn sm primary" id="btn-next-queue">▶ Ir para Próxima da Fila</button>
+            </div>
+
+            <div class="card">
+              <div class="card-title">
+                <span>📜 Eventos Recentes</span>
+                <button class="btn sm" id="btn-clear-events">Limpar</button>
+              </div>
+              <div class="events" id="events-box"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="foot" id="pih-foot">Pronto para refinar seu farm!</div>
+      </div>
+    `;
+  }
+
+  function setupDragging(dragBar) {
+    let dragging = false;
+    let startX = 0;
+    let startY = 0;
+    let origLeft = 0;
+    let origTop = 0;
+
+    dragBar.addEventListener('mousedown', (e) => {
+      if (e.target.closest('button')) return;
+      dragging = true;
+      startX = e.clientX;
+      startY = e.clientY;
+      origLeft = config.hud.left;
+      origTop = config.hud.top;
+      e.preventDefault();
+    });
+
+    win.addEventListener('mousemove', (e) => {
+      if (!dragging || !hostEl) return;
+      const maxL = Math.max(20, (win.innerWidth || 1024) - 80);
+      const maxT = Math.max(20, (win.innerHeight || 768) - 44);
+      config.hud.left = Math.max(4, Math.min(maxL, origLeft + (e.clientX - startX)));
+      config.hud.top = Math.max(4, Math.min(maxT, origTop + (e.clientY - startY)));
+      hostEl.style.left = `${config.hud.left}px`;
+      hostEl.style.top = `${config.hud.top}px`;
+    });
+
+    win.addEventListener('mouseup', () => {
+      if (dragging) {
+        dragging = false;
+        ctx.saveConfig();
+      }
+    });
+  }
+
+  function bindEvents() {
+    const q = (sel) => shadow.querySelector(sel);
+
+    refs.panel = q('#pih-panel');
+    refs.dot = q('#pih-dot');
+    refs.btnPause = q('#btn-pause');
+    refs.btnMin = q('#btn-min');
+    refs.sumPoke = q('#sum-poke');
+    refs.sumHpBar = q('#sum-hp-bar');
+    refs.sumLoc = q('#sum-loc');
+    refs.sumXph = q('#sum-xph');
+    refs.sumKpm = q('#sum-kpm');
+    refs.sumTargetRow = q('#sum-target-row');
+    refs.sumTarget = q('#sum-target');
+    refs.foot = q('#pih-foot');
+
+    setupDragging(q('#pih-drag'));
+
+    refs.btnPause.addEventListener('click', () => {
+      config.paused = !config.paused;
+      ctx.saveConfig();
+      ctx.setNote(config.paused ? 'Automação pausada pelo usuário.' : 'Automação retomada!');
+      render();
+    });
+
+    refs.btnMin.addEventListener('click', () => {
+      config.hud.minimized = !config.hud.minimized;
+      ctx.saveConfig();
+      render();
+    });
+
+    shadow.querySelectorAll('.tab').forEach((tabBtn) => {
+      tabBtn.addEventListener('click', () => {
+        config.hud.tab = tabBtn.dataset.tab;
+        ctx.saveConfig();
+        render();
+      });
+    });
+
+    // ABA 1: Grind & Centro
+    q('#tog-center-rec').addEventListener('click', () => toggleBool(config.centerRecovery, 'enabled'));
+    q('#tog-center-fallback').addEventListener('click', () => toggleBool(config.centerRecovery, 'smartFallbackOnWipes'));
+    q('#inp-center-wait').addEventListener('change', (e) => {
+      config.centerRecovery.idleWaitSec = Math.max(2, Math.min(60, Number(e.target.value) || 5));
+      ctx.saveConfig();
+      render();
+    });
+    q('#inp-center-wipes').addEventListener('change', (e) => {
+      config.centerRecovery.maxWipes = Math.max(1, Math.min(10, Number(e.target.value) || 2));
+      ctx.saveConfig();
+      render();
+    });
+    q('#btn-recover-now').addEventListener('click', () => {
+      state.manualCenterHold = false;
+      if (state.bridge?.queue?.active) {
+        ctx.sendBridgeCmd({ cmd: 'queue.cancel' });
+        return;
+      }
+      const atCenter = Boolean(state.bridge?.noCentro) || dom.isAtPokemonCenter() || dom.isTeamAllDead();
+      if (!atCenter && state.bridge?.socketReady) {
+        const returnSlug =
+          state.bridge.huntSlug ||
+          state.bridge.lastActiveHuntSlug ||
+          state.lastHunt?.slug ||
+          null;
+        ctx.sendBridgeCmd({ cmd: 'healTrip.start', slug: returnSlug });
+        ctx.setNote('⏳ Na fila: aguardando sair de combate p/ ir ao Centro, curar e voltar...');
+        return;
+      }
+      void tickCenterRecovery(ctx, { immediate: true });
+    });
+
+    q('#btn-best-xp').addEventListener('click', () => void goQuickBestXpHunt(ctx));
+    q('#btn-bench-xp').addEventListener('click', () => void benchmarkBestXpHunt(ctx));
+    q('#sel-focus-mode').addEventListener('change', (e) => {
+      config.grind.focusMode = e.target.value;
+      ctx.saveConfig();
+      render();
+    });
+    q('#inp-lv-margin').addEventListener('change', (e) => {
+      config.grind.maxLevelAbovePoke = Math.max(-10, Math.min(15, Number(e.target.value) || 0));
+      ctx.saveConfig();
+      render();
+    });
+    q('#tog-type-adv').addEventListener('click', () => toggleBool(config.grind, 'preferTypeAdvantage'));
+    q('#tog-auto-adv').addEventListener('click', () => toggleBool(config.grind, 'autoAdvanceOnLevel'));
+    q('#btn-go-manual-hunt').addEventListener('click', () => {
+      const sel = q('#sel-manual-hunt');
+      const slug = sel?.value || '';
+      if (!slug) {
+        ctx.setNote('Escolha uma rota no menu primeiro.');
+        return;
+      }
+      const label = sel.options[sel.selectedIndex]?.textContent || slug;
+      void goToRecommendedSlug(ctx, slug, label);
+    });
+    q('#rec-hunts-box').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-rec-slug]');
+      if (!btn) return;
+      void goToRecommendedSlug(ctx, btn.dataset.recSlug, btn.dataset.recLabel || '');
+    });
+
+    // ABA 2: Captura & Alvo
+    q('#tog-target-mode').addEventListener('click', () => {
+      config.capture.targetModeEnabled = !config.capture.targetModeEnabled;
+      if (config.capture.targetModeEnabled) state.manualCenterHold = false;
+      ctx.saveConfig();
+      render();
+    });
+    q('#inp-target-species').addEventListener('input', (e) => {
+      config.capture.targetSpecies = e.target.value;
+      ctx.saveConfig();
+      renderSummaryOnly();
+    });
+    q('#btn-use-current-hunt').addEventListener('click', () => {
+      const hunt = dom.getCurrentHunt();
+      if (hunt?.targetName) {
+        config.capture.targetSpecies = hunt.targetName;
+        config.capture.targetCapturedCount = 0;
+        config.capture.targetModeEnabled = true;
+        ctx.saveConfig();
+        ctx.setNote(`Alvo definido: ${hunt.targetName}`);
+        render();
+      } else {
+        ctx.setNote('Entre em uma hunt primeiro para copiar o Pokémon atual.');
+      }
+    });
+    q('#inp-target-goal').addEventListener('change', (e) => {
+      config.capture.targetGoalCount = Math.max(1, Math.min(999, Number(e.target.value) || 1));
+      ctx.saveConfig();
+      render();
+    });
+    q('#btn-reset-target').addEventListener('click', () => {
+      config.capture.targetCapturedCount = 0;
+      ctx.saveConfig();
+      ctx.setNote('Contador da meta de captura zerado.');
+      render();
+    });
+    q('#tog-target-only').addEventListener('click', () => toggleBool(config.capture, 'targetOnlyCatch'));
+    q('#sel-target-complete').addEventListener('change', (e) => {
+      config.capture.targetOnComplete = e.target.value;
+      ctx.saveConfig();
+    });
+    q('#tog-auto-catch').addEventListener('click', () => toggleBool(config.capture, 'autoCatchEnabled'));
+    q('#tog-shiny-guard').addEventListener('click', () => toggleBool(config.capture, 'shinyGuard'));
+    q('#sel-ball-pref').addEventListener('change', (e) => {
+      config.capture.ballPref = e.target.value;
+      ctx.saveConfig();
+    });
+
+    // ABA 3: Equipe
+    q('#team-list-box').addEventListener('click', (e) => {
+      const row = e.target.closest('[data-poke-idx]');
+      if (!row) return;
+      const idx = Number(row.dataset.pokeIdx);
+      const team = dom.getTeamPokemons();
+      const target = team[idx];
+      if (target && !target.isActive) {
+        const clickEl = dom.$('.pl-info', target.el) || target.el;
+        clickEl.click();
+        ctx.setNote(`Trocando para ${target.name}...`);
+      }
+    });
+    q('#sel-team-mode').addEventListener('change', (e) => {
+      config.team.rotationMode = e.target.value;
+      ctx.saveConfig();
+      render();
+    });
+    q('#inp-team-cap').addEventListener('change', (e) => {
+      config.team.targetLevelCap = Math.max(2, Number(e.target.value) || 25);
+      ctx.saveConfig();
+    });
+    q('#inp-rescue-hp').addEventListener('change', (e) => {
+      config.team.rescueHpPct = Math.max(15, Math.min(85, Number(e.target.value) || 45));
+      ctx.saveConfig();
+    });
+    q('#tog-auto-evolve').addEventListener('click', () => toggleBool(config.team, 'autoEvolve'));
+
+    // ABA 4: Extras
+    q('#tog-daily-pass').addEventListener('click', () => toggleBool(config.extras, 'autoDailyPass'));
+    q('#tog-free-prey').addEventListener('click', () => toggleBool(config.extras, 'autoFreePrey'));
+    q('#tog-eco-mode').addEventListener('click', () => {
+      config.extras.ecoMode = !config.extras.ecoMode;
+      applyEcoMode(doc, config.extras.ecoMode);
+      ctx.saveConfig();
+      render();
+    });
+    q('#tog-inline-badges').addEventListener('click', () => {
+      config.extras.showInlineBadges = !config.extras.showInlineBadges;
+      ctx.saveConfig();
+      ctx.syncOverlays?.();
+      render();
+    });
+    q('#btn-claim-now').addEventListener('click', async () => {
+      await tickDailyPass(ctx, true);
+      await tickFreePrey(ctx, true);
+    });
+    q('#btn-top-catch').addEventListener('click', () => void hopTopCatchRoute(ctx, true));
+    q('#inp-manual-queue').addEventListener('change', (e) => {
+      config.extras.manualQueueText = e.target.value;
+      ctx.saveConfig();
+    });
+    q('#btn-next-queue').addEventListener('click', () => {
+      config.extras.manualQueueText = q('#inp-manual-queue').value;
+      ctx.saveConfig();
+      void goNextManualQueueHunt(ctx);
+    });
+    q('#btn-clear-events').addEventListener('click', () => {
+      state.events = [];
+      render();
+    });
+  }
+
+  function setToggleVisual(sel, on) {
+    const el = shadow.querySelector(sel);
+    if (!el) return;
+    el.classList.toggle('on', Boolean(on));
+    const st = el.querySelector('.state');
+    if (st) st.textContent = on ? 'ON' : 'OFF';
+  }
+
+  function renderSummaryOnly() {
+    if (!shadow) return;
+    const poke = dom.getActivePokemon();
+    const hunt = dom.getCurrentHunt();
+    const atCenter = dom.isAtPokemonCenter();
+    const metrics = computeLiveMetrics(state.session);
+
+    // Dot status
+    let dotCls = 'dot';
+    if (config.paused) dotCls = 'dot paused';
+    else if (state.shinyOnScreen) dotCls = 'dot shiny';
+    else if (atCenter) dotCls = 'dot center';
+    refs.dot.className = dotCls;
+
+    refs.btnPause.textContent = config.paused ? '▶' : '⏸';
+    refs.btnPause.classList.toggle('pause-on', Boolean(config.paused));
+
+    if (poke) {
+      const typesLabel = poke.types.map((t) => TYPE_LABELS_PT[t] || t).join('/');
+      refs.sumPoke.textContent = `${poke.name} Nv ${poke.level}${typesLabel ? ` (${typesLabel})` : ''}`;
+      const hp = poke.hpPercent ?? 100;
+      refs.sumHpBar.style.width = `${Math.max(0, Math.min(100, hp))}%`;
+      refs.sumHpBar.classList.toggle('low', hp < 40);
+    } else {
+      refs.sumPoke.textContent = 'Aguardando login...';
+      refs.sumHpBar.style.width = '0%';
+    }
+
+    if (hunt) {
+      refs.sumLoc.textContent = `${hunt.targetName} · Nv ${hunt.targetLevel}`;
+      refs.sumLoc.className = 'sum-val';
+    } else if (atCenter) {
+      refs.sumLoc.textContent = '🏥 Centro Pokémon';
+      refs.sumLoc.className = 'sum-val center-tag';
+    } else {
+      refs.sumLoc.textContent = 'Fora de hunt';
+      refs.sumLoc.className = 'sum-val';
+    }
+
+    refs.sumXph.textContent = metrics.xpPerHour > 0 ? formatCompactPt(metrics.xpPerHour) : '—';
+    refs.sumKpm.textContent = metrics.killsPerMin > 0 ? String(metrics.killsPerMin) : '—';
+
+    if (config.capture.targetModeEnabled && config.capture.targetSpecies.trim()) {
+      refs.sumTargetRow.style.display = 'flex';
+      refs.sumTarget.textContent = `${config.capture.targetSpecies.trim()} (${config.capture.targetCapturedCount}/${config.capture.targetGoalCount})`;
+    } else {
+      refs.sumTargetRow.style.display = 'none';
+    }
+
+    refs.foot.textContent = state.lastNote || 'Monitorando interface do jogo';
+  }
+
+  function render() {
+    if (!shadow) return;
+    renderSummaryOnly();
+
+    const q = (sel) => shadow.querySelector(sel);
+    refs.panel.classList.toggle('min', Boolean(config.hud.minimized));
+    refs.btnMin.textContent = config.hud.minimized ? '+' : '−';
+
+    shadow.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.tab === config.hud.tab));
+    shadow.querySelectorAll('.pane').forEach((p) => p.classList.toggle('active', p.dataset.pane === config.hud.tab));
+
+    // Sync toggles & inputs (avoid overwriting focused inputs)
+    const setVal = (sel, val) => {
+      const el = q(sel);
+      if (el && shadow.activeElement !== el) el.value = String(val ?? '');
+    };
+
+    // Aba 1
+    setToggleVisual('#tog-center-rec', config.centerRecovery.enabled);
+    setToggleVisual('#tog-center-fallback', config.centerRecovery.smartFallbackOnWipes);
+    setVal('#inp-center-wait', config.centerRecovery.idleWaitSec);
+    setVal('#inp-center-wipes', config.centerRecovery.maxWipes);
+    q('#lbl-wipes').textContent = `${state.stats.centerReturns} retorno(s)`;
+    const bridgeLbl = q('#lbl-bridge-status');
+    if (bridgeLbl) {
+      if (state.bridge?.socketReady) {
+        bridgeLbl.textContent = '✓ Conectada';
+        bridgeLbl.style.color = '#86efac';
+      } else {
+        bridgeLbl.textContent = '⚠️ Dê F5 no jogo (1x)';
+        bridgeLbl.style.color = '#fcd34d';
+      }
+    }
+
+    const recBtn = q('#btn-recover-now');
+    if (recBtn) {
+      const qState = state.bridge?.queue;
+      const atCenter = Boolean(state.bridge?.noCentro) || dom.isAtPokemonCenter() || dom.isTeamAllDead();
+      if (qState?.active) {
+        recBtn.classList.add('warn');
+        if (qState.stage === 'waiting_combat') {
+          const secTxt = qState.combatLeftMs > 0 ? ` (${(qState.combatLeftMs / 1000).toFixed(1)}s)` : '...';
+          const actionLbl = qState.mode === 'switch_hunt' ? 'trocar rota' : 'sair de combate';
+          recBtn.textContent = `⏳ Na fila: ${actionLbl}${secTxt} · Cancelar`;
+        } else if (qState.stage === 'going_center') {
+          recBtn.textContent = '🏥 Indo ao Centro... (Cancelar)';
+        } else {
+          recBtn.textContent = qState.mode === 'switch_hunt' ? '🚀 Entrando na rota...' : '✨ Curando e voltando à hunt...';
+        }
+      } else {
+        recBtn.classList.remove('warn');
+        recBtn.textContent = atCenter
+          ? '⚡ Curar e Voltar p/ Hunt Agora'
+          : '🏥 Ir ao Centro, Curar e Voltar';
+      }
+    }
+
+    const dayType = dom.getSeasonalDayType();
+    q('#lbl-day-type').textContent = `Dia: ${dayType ? TYPE_LABELS_PT[dayType] || dayType : '—'}`;
+    setVal('#sel-focus-mode', config.grind.focusMode);
+    setVal('#inp-lv-margin', config.grind.maxLevelAbovePoke);
+    q('#lbl-step-val').textContent = String(config.grind.levelStep || 5);
+    setToggleVisual('#tog-type-adv', config.grind.preferTypeAdvantage);
+    setToggleVisual('#tog-auto-adv', config.grind.autoAdvanceOnLevel);
+
+    // Dropdown de Seleção Manual + Top 3 Recomendações Elementais
+    const recBox = q('#rec-hunts-box');
+    const manualSel = q('#sel-manual-hunt');
+    const poke = dom.getActivePokemon();
+    const trainerLv = dom.getTrainerInfo()?.level ?? poke?.level ?? 1;
+    const huntsList = state.bridge?.hunts || [];
+
+    if (manualSel && shadow.activeElement !== manualSel) {
+      const sig = `${trainerLv}|${poke?.name || ''}|${(poke?.types || []).join(',')}|${huntsList.length}|${getSpeciesCatalogSize()}|${state.bridge.huntSlug || ''}`;
+      if (sig !== lastManualHuntSig) {
+        lastManualHuntSig = sig;
+        if (huntsList.length === 0) {
+          manualSel.innerHTML = '<option value="">Dê F5 (1x) para carregar rotas</option>';
+        } else {
+          const allUnlocked = rankHuntsForPokemon(huntsList, poke || { level: trainerLv, types: [] }, {
+            trainerLevel: trainerLv,
+            unlockedSlugs: state.bridge.huntsLiberadas,
+            maxLevel: trainerLv,
+            focusMode: config.grind.focusMode,
+            preferTypeAdvantage: config.grind.preferTypeAdvantage,
+          }).sort((a, b) => b.nivel - a.nivel || b.offMult - a.offMult || a.nome.localeCompare(b.nome));
+
+          const prevVal = manualSel.value || state.bridge.huntSlug || '';
+          manualSel.innerHTML = allUnlocked
+            .map((h) => {
+              const typesTxt = h.defenderTypes.map((t) => TYPE_LABELS_PT[t] || t).join('/');
+              const multTxt = `${h.offMult}×`;
+              const selected = h.slug === prevVal ? ' selected' : '';
+              return `<option value="${escapeHtml(h.slug)}"${selected}>Nv ${h.nivel} · ${escapeHtml(h.nome)} (${multTxt}${typesTxt ? ` · ${escapeHtml(typesTxt)}` : ''})</option>`;
+            })
+            .join('');
+        }
+      }
+    }
+
+    if (recBox) {
+      if (!poke || huntsList.length === 0) {
+        recBox.innerHTML = '<div class="ev">Dê F5 (1x) ou entre em jogo para ver o Top 3 elemental.</div>';
+      } else {
+        const margin = config.grind.focusMode === 'seguro' ? 0 : config.grind.maxLevelAbovePoke;
+        const maxLv = Math.max(1, Math.min(trainerLv, poke.level + margin));
+        const top3 = rankHuntsForPokemon(huntsList, poke, {
+          trainerLevel: trainerLv,
+          unlockedSlugs: state.bridge.huntsLiberadas,
+          maxLevel: maxLv,
+          focusMode: config.grind.focusMode,
+          preferTypeAdvantage: config.grind.preferTypeAdvantage,
+        }).slice(0, 3);
+
+        if (top3.length === 0) {
+          recBox.innerHTML = '<div class="ev">Nenhuma rota liberada encontrada para este nível.</div>';
+        } else {
+          recBox.innerHTML = top3
+            .map((h, idx) => {
+              const multCls = h.offMult >= 2 ? 'mult-good' : h.offMult < 1 ? 'mult-bad' : 'mult-ok';
+              const defLabel = h.defenderTypes.map((t) => TYPE_LABELS_PT[t] || t).join('/');
+              const isHere = state.bridge.huntSlug === h.slug && !state.bridge.noCentro;
+              return `
+                <div class="rec-item">
+                  <div class="rec-info">
+                    <span class="rec-name">#${idx + 1} ${escapeHtml(h.nome)} (Nv ${h.nivel})</span>
+                    <span class="rec-sub"><span class="${multCls}">${h.offMult}× dano</span>${defLabel ? ` · ${escapeHtml(defLabel)}` : ''}</span>
+                  </div>
+                  <button class="btn sm ${isHere ? 'success' : 'primary'}" data-rec-slug="${escapeHtml(h.slug)}" data-rec-label="${escapeHtml(h.nome)} (Nv ${h.nivel})">${isHere ? 'Aqui' : 'Ir'}</button>
+                </div>`;
+            })
+            .join('');
+        }
+      }
+    }
+
+    // Aba 2
+    setToggleVisual('#tog-target-mode', config.capture.targetModeEnabled);
+    setVal('#inp-target-species', config.capture.targetSpecies);
+    setVal('#inp-target-goal', config.capture.targetGoalCount);
+    q('#lbl-target-prog').textContent = `${config.capture.targetCapturedCount} / ${config.capture.targetGoalCount}`;
+    setToggleVisual('#tog-target-only', config.capture.targetOnlyCatch);
+    setVal('#sel-target-complete', config.capture.targetOnComplete);
+    setToggleVisual('#tog-auto-catch', config.capture.autoCatchEnabled);
+    setToggleVisual('#tog-shiny-guard', config.capture.shinyGuard);
+    setVal('#sel-ball-pref', config.capture.ballPref);
+    q('#lbl-catches').textContent = `${state.stats.captures} captura(s)`;
+
+    // Aba 3: Equipe com Rank de IV / Nota / Comparação com Box
+    const team = dom.getTeamPokemons();
+    const bridgeTeam = state.bridge?.teamDetails || [];
+    const boxBestMap = state.bridge?.boxBestBySpecies || {};
+    q('#lbl-team-count').textContent = `${team.length} no time`;
+    const teamBox = q('#team-list-box');
+    if (team.length === 0) {
+      teamBox.innerHTML = '<div class="ev">Nenhum Pokémon visível na barra lateral.</div>';
+    } else {
+      teamBox.innerHTML = team
+        .map((p, i) => {
+          const detail =
+            bridgeTeam.find((b) => String(b.id) === String(p.id)) ||
+            bridgeTeam[i] ||
+            null;
+          const rated = detail ? ratePokemonStats(detail) : null;
+          const boxTip =
+            detail && detail.speciesId != null
+              ? compareWithBoxBest(detail, boxBestMap[String(detail.speciesId)])
+              : null;
+
+          const badgeHtml = rated
+            ? `<span class="rank-badge ${escapeHtml(rated.tierClass)}" title="${escapeHtml(rated.verdict)}">Rank ${escapeHtml(rated.rank)}</span>`
+            : '';
+
+          const metaParts = [];
+          if (rated?.ivTotal != null) metaParts.push(`IV ${rated.ivTotal}/186 (${rated.ivPct}%)`);
+          if (rated?.potencia != null) metaParts.push(`P${rated.potencia}`);
+          if (rated?.qualidade != null) metaParts.push(`Q ${rated.qualidade.toFixed(2).replace('.', ',')}`);
+          if (rated?.nota != null) metaParts.push(`Nota ${rated.nota.toFixed(2).replace('.', ',')}`);
+
+          const ivsLine = rated?.breakdown
+            ? `<div class="team-ivs">HP ${rated.breakdown.hp} · Atk ${rated.breakdown.atk} · Def ${rated.breakdown.def} · SpA ${rated.breakdown.spAtk} · SpD ${rated.breakdown.spDef} · Spe ${rated.breakdown.speed}</div>`
+            : '';
+
+          const metaLine = metaParts.length
+            ? `<div class="team-meta">${escapeHtml(metaParts.join(' · '))}</div>`
+            : '<div class="team-meta">Dê F5 (1x) para ler IVs e calcular Rank</div>';
+
+          const verdictLine = rated?.score != null ? `<div class="team-verdict">${escapeHtml(rated.verdict)}</div>` : '';
+          const boxLine = boxTip ? `<div class="team-box-tip">${escapeHtml(boxTip.text)}</div>` : '';
+
+          return `
+          <div class="team-item ${p.isActive ? 'active' : ''}" data-poke-idx="${i}">
+            <div class="team-top">
+              <span class="team-left">${p.isActive ? '⚔️ ' : ''}${escapeHtml(p.name)} <b>Nv ${p.level}</b> ${badgeHtml}</span>
+              <span class="team-hp ${p.hpPercent < 40 ? 'low' : ''}">${p.hpPercent}% HP</span>
+            </div>
+            ${metaLine}
+            ${ivsLine}
+            ${verdictLine}
+            ${boxLine}
+          </div>`;
+        })
+        .join('');
+    }
+    setVal('#sel-team-mode', config.team.rotationMode);
+    setVal('#inp-team-cap', config.team.targetLevelCap);
+    setVal('#inp-rescue-hp', config.team.rescueHpPct);
+    setToggleVisual('#tog-auto-evolve', config.team.autoEvolve);
+
+    // Aba 4
+    setToggleVisual('#tog-daily-pass', config.extras.autoDailyPass);
+    setToggleVisual('#tog-free-prey', config.extras.autoFreePrey);
+    setToggleVisual('#tog-eco-mode', config.extras.ecoMode);
+    setToggleVisual('#tog-inline-badges', config.extras.showInlineBadges !== false);
+    setVal('#inp-manual-queue', config.extras.manualQueueText);
+
+    const evBox = q('#events-box');
+    if (state.events.length === 0) {
+      evBox.innerHTML = '<div class="ev">Nenhum evento registrado ainda.</div>';
+    } else {
+      evBox.innerHTML = state.events
+        .slice(0, 25)
+        .map((ev) => `<div class="ev ${escapeHtml(ev.tone)}">[${escapeHtml(ev.time)}] ${escapeHtml(ev.text)}</div>`)
+        .join('');
+    }
+  }
+
+  function mount() {
+    doc.getElementById(HUD_HOST_ID)?.remove();
+    hostEl = doc.createElement('div');
+    hostEl.id = HUD_HOST_ID;
+    hostEl.style.left = `${Math.max(4, config.hud.left)}px`;
+    hostEl.style.top = `${Math.max(4, config.hud.top)}px`;
+
+    shadow = hostEl.attachShadow({ mode: 'open' });
+    shadow.innerHTML = buildTemplate();
+    doc.body.appendChild(hostEl);
+
+    panelEl = shadow.querySelector('#pih-panel');
+    bindEvents();
+    applyEcoMode(doc, config.extras.ecoMode);
+    render();
+  }
+
+  function resetPosition() {
+    config.hud.left = 16;
+    config.hud.top = 64;
+    config.hud.minimized = false;
+    ctx.saveConfig();
+    if (hostEl) {
+      hostEl.style.left = '16px';
+      hostEl.style.top = '64px';
+    }
+    render();
+  }
+
+  function unmount() {
+    hostEl?.remove();
+    hostEl = null;
+    shadow = null;
+    panelEl = null;
+  }
+
+  return { mount, render, resetPosition, unmount };
+}

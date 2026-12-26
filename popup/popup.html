@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <title>PokeIdle Companion</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="wrap">
+    <header class="head">
+      <div class="brand">
+        <span class="ball-icon"></span>
+        <div>
+          <h1>PokeIdle Companion</h1>
+          <p id="status-line">Verificando aba do jogo...</p>
+        </div>
+      </div>
+      <span id="badge" class="badge off">Offline</span>
+    </header>
+
+    <section id="stats-box" class="stats">
+      <div class="stat">
+        <span class="lbl">Pokémon Ativo</span>
+        <strong id="st-poke">—</strong>
+      </div>
+      <div class="stat">
+        <span class="lbl">Local / Hunt</span>
+        <strong id="st-hunt">—</strong>
+      </div>
+      <div class="stat">
+        <span class="lbl">XP / hora</span>
+        <strong id="st-xph">—</strong>
+      </div>
+      <div class="stat">
+        <span class="lbl">Alvo Captura</span>
+        <strong id="st-target">—</strong>
+      </div>
+    </section>
+
+    <div class="actions">
+      <button id="btn-toggle-pause" class="btn primary" disabled>Pausar / Retomar</button>
+      <button id="btn-show-hud" class="btn" disabled>Mostrar / Resetar Painel</button>
+      <button id="btn-open-game" class="btn accent">Abrir pokeidle.io/app</button>
+    </div>
+
+    <footer class="foot">
+      100% leitura visual (DOM) · Sem interceptação de API
+    </footer>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>
