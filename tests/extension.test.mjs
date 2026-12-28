@@ -275,7 +275,7 @@ test('Treino de Equipe & Telemetria & Bundles dist/*', () => {
   assert.ok(selectRecoveryCandidate([{ regionName: 'Rota 1', areaLevel: 3, title: 'Pidgey', labelText: 'Nv 3', signature: 'r1' }], { pokeLevel: 5 }));
 
   const manifest = JSON.parse(fs.readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
-  assert.equal(manifest.version, '1.14.0');
+  assert.equal(manifest.version, '1.15.2');
 
   for (const rel of ['dist/page-bridge.js', 'dist/content-early.js', 'dist/content.js', 'dist/pokeidle-companion.user.js']) {
     const code = fs.readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8');
@@ -1111,4 +1111,126 @@ test('Comparador de Pokémons: calcula diferenças exatas de Nota, IV Total, 6 I
   assert.equal(diagB.tagText, '🌟 Excelente');
   assert.match(diagB.headline, /Boa Potência \(P3\)/);
   assert.match(diagB.statTip, /Atk 30/);
+});
+
+test('Desistir do Combate instantâneo: clica no botão Desistir, interrompe espera de 3s e troca de hunt na hora', async () => {
+  const bridgeCode = fs.readFileSync(new URL('../src/bridge/page-bridge.js', import.meta.url), 'utf8');
+  const docListeners = {};
+  let fleeClicked = 0;
+
+  class FakeWebSocket {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      this.listeners = {};
+      this.sent = [];
+    }
+    addEventListener(type, fn) {
+      (this.listeners[type] ||= []).push(fn);
+    }
+    send(data) {
+      this.sent.push(JSON.parse(data));
+    }
+    receiveServerFrame(obj) {
+      for (const fn of this.listeners.message || []) fn({ data: JSON.stringify(obj) });
+    }
+  }
+
+  let activeWsRef = null;
+  let confirmOpen = false;
+  let confirmClicked = 0;
+  const fakeConfirmBtn = {
+    disabled: false,
+    textContent: 'Confirmar',
+    click: () => {
+      confirmClicked++;
+      confirmOpen = false;
+      // Simula o jogo enviando o frame WS de desistência e liberando o combate na hora
+      activeWsRef.send(JSON.stringify({ t: 'combate.desistir' }));
+      activeWsRef.receiveServerFrame({ t: 'estado', estado: { centroLivreEm: 0 } });
+    },
+  };
+  const fakeFleeBtn = {
+    disabled: false,
+    textContent: 'Desistir do Combate',
+    getAttribute: () => '',
+    closest: () => null,
+    click: () => {
+      fleeClicked++;
+      confirmOpen = true;
+    },
+  };
+
+  const sandbox = {
+    window: null,
+    location: { href: 'https://pokeidle.io/app', host: 'pokeidle.io', hostname: 'pokeidle.io' },
+    URL,
+    setTimeout,
+    setInterval,
+    clearInterval,
+    Date,
+    CustomEvent: class {
+      constructor(type, init) {
+        this.type = type;
+        this.detail = init?.detail;
+      }
+    },
+    WebSocket: FakeWebSocket,
+    document: {
+      documentElement: { dataset: {} },
+      querySelector: (sel) => {
+        if (sel.includes('#confirmar-sim')) return confirmOpen ? fakeConfirmBtn : null;
+        if (sel.includes('#desistir-combate')) return fakeFleeBtn;
+        return null;
+      },
+      querySelectorAll: () => [fakeFleeBtn],
+      addEventListener(type, fn) {
+        (docListeners[type] ||= []).push(fn);
+      },
+      dispatchEvent(ev) {
+        for (const fn of docListeners[ev.type] || []) fn(ev);
+      },
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.window.top = sandbox.window;
+  vm.runInNewContext(bridgeCode, sandbox);
+
+  const ws = new sandbox.WebSocket('wss://pokeidle.io/ws');
+  activeWsRef = ws;
+  const now0 = Date.now();
+  ws.receiveServerFrame({
+    t: 'welcome',
+    hunts: [
+      { slug: 'rota-2', nome: 'Rota 2', area: 'kanto', nivel: 5 },
+      { slug: 'rota-25', nome: 'Rota 25', area: 'kanto', nivel: 15 },
+    ],
+    estado: {
+      servidorAgora: now0,
+      centroLivreEm: now0 + 3000,
+      level: 20,
+      noCentro: false,
+      huntSlug: 'rota-2',
+      activeId: 1,
+      pokemons: [{ id: 1, slot: 0, hp: 60, maxHp: 60 }],
+    },
+  });
+
+  // Pede troca de rota estando com trava de 3s de combate!
+  sandbox.document.dispatchEvent(
+    new sandbox.CustomEvent('__pih_cmd', {
+      detail: JSON.stringify({ cmd: 'huntSwitch.queue', slug: 'rota-25' }),
+    })
+  );
+
+  // Deve clicar em Desistir + Confirmar e mandar hunt.select em menos de 450ms (sem esperar 3s!)
+  await new Promise((r) => setTimeout(r, 420));
+  assert.equal(fleeClicked, 1, 'Deve clicar no botão nativo #desistir-combate');
+  assert.equal(confirmClicked, 1, 'Deve confirmar automaticamente em #confirmar-sim');
+  assert.ok(
+    ws.sent.some((f) => f.t === 'hunt.select' && f.slug === 'rota-25'),
+    'Deve enviar hunt.select imediatamente após desistir do combate'
+  );
+  // Encerra a fila limpando o interval
+  ws.receiveServerFrame({ t: 'estado', estado: { huntSlug: 'rota-25' } });
 });

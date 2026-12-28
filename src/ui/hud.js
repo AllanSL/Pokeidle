@@ -47,7 +47,7 @@ export function createHudController(ctx) {
           <div class="brand">
             <span class="dot" id="pih-dot"></span>
             <span>PokeIdle Companion</span>
-            <span class="brand-ver">v1.14</span>
+            <span class="brand-ver">v1.15</span>
           </div>
           <div class="head-btns">
             <button class="icon-btn" id="btn-pause" title="Pausar / Retomar">${config.paused ? '▶' : '⏸'}</button>

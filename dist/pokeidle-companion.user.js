@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokeIdle Companion — Grind & QoL
 // @namespace    https://pokeidle.io/
-// @version      1.14.0
+// @version      1.15.2
 // @description  Cura automática no Centro Pokémon, retorno à hunt, otimizador de XP, captura por alvo e treino de equipe para pokeidle.io
 // @match        https://pokeidle.io/app*
 // @match        https://www.pokeidle.io/app*
@@ -30,6 +30,7 @@
   let officialRaterLoading = false;
   let pokemonsMetaDirty = true;
   let lastServerError = '';
+  let learnedFleeFrame = null;
 
   const ensureOfficialRater = () => {
     if (officialRaterFn || officialRaterLoading) return;
@@ -307,6 +308,94 @@
     }
   };
 
+  const isElemVisible = (el) => {
+    if (!el || el.disabled) return false;
+    try {
+      const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
+      if (style && (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0')) {
+        return false;
+      }
+    } catch {
+      // ignore
+    }
+    return true;
+  };
+
+  const findFleeButtonInDom = () => {
+    try {
+      if (typeof document.querySelector !== 'function') return null;
+      const direct = document.querySelector(
+        '#desistir-combate, button.desistir-combate, #btn-desistir, #btn-fugir, [data-acao="desistir"], [data-acao="fugir"]'
+      );
+      if (direct && isElemVisible(direct)) return direct;
+
+      if (typeof document.querySelectorAll !== 'function') return null;
+      const btns = document.querySelectorAll('button, [role="button"]');
+      const fleeRe = /\b(desistir|fugir|sair do combate|flee)\b/i;
+      for (const btn of btns) {
+        if (!btn || !isElemVisible(btn)) continue;
+        if (typeof btn.closest === 'function' && btn.closest('#pih-companion-root')) continue;
+        const txt = String(btn.textContent || '').trim();
+        const title = String(btn.getAttribute?.('title') || '').trim();
+        const aria = String(btn.getAttribute?.('aria-label') || '').trim();
+        if (fleeRe.test(txt) || fleeRe.test(title) || fleeRe.test(aria)) {
+          return btn;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  };
+
+  const confirmFleeDialog = () => {
+    let attempts = 0;
+    const tryClickConfirm = () => {
+      attempts++;
+      try {
+        const simBtn =
+          typeof document.querySelector === 'function'
+            ? document.querySelector('#confirmar-sim')
+            : null;
+        if (simBtn && isElemVisible(simBtn) && typeof simBtn.click === 'function') {
+          simBtn.click();
+          combatFreeAtLocalMs = Math.min(combatFreeAtLocalMs, Date.now() + 220);
+          return true;
+        }
+      } catch {
+        // ignore
+      }
+      if (attempts < 12) {
+        setTimeout(tryClickConfirm, 50);
+      }
+      return false;
+    };
+    setTimeout(tryClickConfirm, 40);
+  };
+
+  /**
+   * Cessa o combate imediatamente clicando no botão nativo #desistir-combate + #confirmar-sim
+   * (ou reenviando o frame WebSocket aprendido no modo Pocket).
+   */
+  const tryFleeCombatNow = () => {
+    const btn = findFleeButtonInDom();
+    if (btn && typeof btn.click === 'function') {
+      try {
+        btn.click();
+        confirmFleeDialog();
+        combatFreeAtLocalMs = Math.min(combatFreeAtLocalMs, Date.now() + 340);
+        return true;
+      } catch {
+        // fallback abaixo
+      }
+    }
+    if (learnedFleeFrame && sendToGameWs(learnedFleeFrame)) {
+      combatFreeAtLocalMs = Math.min(combatFreeAtLocalMs, Date.now() + 240);
+      return true;
+    }
+    return false;
+  };
+
   const stopQueue = (eventPayload = null) => {
     queue = null;
     if (queueTimer) {
@@ -338,6 +427,10 @@
         }
         if (now < combatFreeAtLocalMs) {
           if (queue.stage !== 'waiting_combat') queue.stage = 'waiting_combat';
+          if (now - (queue.lastFleeTryAt || 0) >= 950) {
+            queue.lastFleeTryAt = now;
+            tryFleeCombatNow();
+          }
           if (now - (queue.lastUiEmitAt || 0) >= 400) {
             queue.lastUiEmitAt = now;
             emitState(false);
@@ -369,10 +462,13 @@
         if (queue.stage !== 'waiting_combat') {
           queue.stage = 'waiting_combat';
         }
+        if (now - (queue.lastFleeTryAt || 0) >= 950) {
+          queue.lastFleeTryAt = now;
+          tryFleeCombatNow();
+        }
         // Atualiza contagem regressiva na UI a cada ~400ms
         if (now - (queue.lastUiEmitAt || 0) >= 400) {
           queue.lastUiEmitAt = now;
-          pokemonsMetaDirty = true;
           emitState(false);
         }
         return;
@@ -535,6 +631,14 @@
       mode === 'team_ops_and_return'
         ? returnSlug
         : returnSlug || gameState.huntSlug || gameState.lastActiveHuntSlug || null;
+    // Se estamos em hunt e o botão #desistir-combate está visível, já cessa o combate imediatamente!
+    let fledOnStart = false;
+    if (!gameState.noCentro) {
+      const fleeBtn = findFleeButtonInDom();
+      if (fleeBtn) {
+        fledOnStart = tryFleeCombatNow();
+      }
+    }
     queue = {
       mode,
       stage: gameState.noCentro ? 'healing' : Date.now() < combatFreeAtLocalMs ? 'waiting_combat' : mode === 'switch_hunt' ? 'returning' : 'going_center',
@@ -546,6 +650,7 @@
       opsDoneAt: 0,
       label: extra?.label ? String(extra.label) : '',
       startedAt: Date.now(),
+      lastFleeTryAt: fledOnStart ? Date.now() : 0,
       lastSendAt: 0,
       lastUiEmitAt: 0,
       healedAt: 0,
@@ -761,6 +866,20 @@
 
     NativeWS.prototype.send = function (data) {
       bindSocket(this, this?.url);
+      if (
+        typeof data === 'string' &&
+        data.charCodeAt(0) === 123 &&
+        /desist|fugir|flee|abandon|combate\.sair|batalha\.sair|luta\.sair/i.test(data)
+      ) {
+        try {
+          const parsed = JSON.parse(data);
+          if (parsed && typeof parsed.t === 'string') {
+            learnedFleeFrame = parsed;
+          }
+        } catch {
+          // ignore
+        }
+      }
       return origSend.apply(this, arguments);
     };
   }
@@ -814,7 +933,7 @@
 
 window.addEventListener('DOMContentLoaded', () => {
 /**
- * PokeIdle Companion — Grind & QoL v1.14.0
+ * PokeIdle Companion — Grind & QoL v1.15.2
  * Gerado automaticamente por src/build.mjs
  */
 (() => {
@@ -6023,7 +6142,7 @@ function createHudController(ctx) {
           <div class="brand">
             <span class="dot" id="pih-dot"></span>
             <span>PokeIdle Companion</span>
-            <span class="brand-ver">v1.14</span>
+            <span class="brand-ver">v1.15</span>
           </div>
           <div class="head-btns">
             <button class="icon-btn" id="btn-pause" title="Pausar / Retomar">${config.paused ? '▶' : '⏸'}</button>
@@ -7592,8 +7711,8 @@ function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.documen
           state.bridge.queue.mode === 'switch_hunt'
             ? 'trocar de rota'
             : state.bridge.queue.mode === 'team_ops_and_return'
-            ? 'trocar equipe no Centro'
-            : 'ir ao Centro';
+              ? 'trocar equipe no Centro'
+              : 'ir ao Centro';
         state.lastNote = `⏳ Na fila: aguardando sair de combate${s} p/ ${dest}...`;
       } else if (state.bridge.queue.stage === 'going_center') {
         state.lastNote =
@@ -7607,8 +7726,8 @@ function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.documen
           state.bridge.queue.mode === 'switch_hunt'
             ? '🚀 Entrando na rota selecionada...'
             : state.bridge.queue.mode === 'team_ops_and_return'
-            ? '🚀 Equipe atualizada! Voltando para a hunt...'
-            : '✨ Curando equipe no Centro e retornando à hunt...';
+              ? '🚀 Equipe atualizada! Voltando para a hunt...'
+              : '✨ Curando equipe no Centro e retornando à hunt...';
       }
       hud?.render();
       return;
@@ -7822,8 +7941,8 @@ function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.documen
       location: hunt
         ? `${hunt.targetName} · Nv ${hunt.targetLevel}`
         : dom.isAtPokemonCenter()
-        ? '🏥 Centro Pokémon'
-        : 'Fora de hunt',
+          ? '🏥 Centro Pokémon'
+          : 'Fora de hunt',
       xpPerHour: metrics.xpPerHour > 0 ? formatCompactPt(metrics.xpPerHour) : '—',
       targetSummary:
         config.capture.targetModeEnabled && config.capture.targetSpecies.trim()

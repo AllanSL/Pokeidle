@@ -1,5 +1,5 @@
 /**
- * PokeIdle Companion — Grind & QoL v1.14.0
+ * PokeIdle Companion — Grind & QoL v1.15.2
  * Gerado automaticamente por src/build.mjs
  */
 (() => {
@@ -5208,7 +5208,7 @@ function createHudController(ctx) {
           <div class="brand">
             <span class="dot" id="pih-dot"></span>
             <span>PokeIdle Companion</span>
-            <span class="brand-ver">v1.14</span>
+            <span class="brand-ver">v1.15</span>
           </div>
           <div class="head-btns">
             <button class="icon-btn" id="btn-pause" title="Pausar / Retomar">${config.paused ? '▶' : '⏸'}</button>
@@ -6777,8 +6777,8 @@ function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.documen
           state.bridge.queue.mode === 'switch_hunt'
             ? 'trocar de rota'
             : state.bridge.queue.mode === 'team_ops_and_return'
-            ? 'trocar equipe no Centro'
-            : 'ir ao Centro';
+              ? 'trocar equipe no Centro'
+              : 'ir ao Centro';
         state.lastNote = `⏳ Na fila: aguardando sair de combate${s} p/ ${dest}...`;
       } else if (state.bridge.queue.stage === 'going_center') {
         state.lastNote =
@@ -6792,8 +6792,8 @@ function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.documen
           state.bridge.queue.mode === 'switch_hunt'
             ? '🚀 Entrando na rota selecionada...'
             : state.bridge.queue.mode === 'team_ops_and_return'
-            ? '🚀 Equipe atualizada! Voltando para a hunt...'
-            : '✨ Curando equipe no Centro e retornando à hunt...';
+              ? '🚀 Equipe atualizada! Voltando para a hunt...'
+              : '✨ Curando equipe no Centro e retornando à hunt...';
       }
       hud?.render();
       return;
@@ -7007,8 +7007,8 @@ function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.documen
       location: hunt
         ? `${hunt.targetName} · Nv ${hunt.targetLevel}`
         : dom.isAtPokemonCenter()
-        ? '🏥 Centro Pokémon'
-        : 'Fora de hunt',
+          ? '🏥 Centro Pokémon'
+          : 'Fora de hunt',
       xpPerHour: metrics.xpPerHour > 0 ? formatCompactPt(metrics.xpPerHour) : '—',
       targetSummary:
         config.capture.targetModeEnabled && config.capture.targetSpecies.trim()
