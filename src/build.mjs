@@ -48,7 +48,7 @@ const chunks = MODULE_FILES.map((rel) => {
 });
 
 const banner = `/**
- * PokeIdle Companion — Grind & QoL v1.8.0
+ * PokeIdle Companion — Grind & QoL v1.14.0
  * Gerado automaticamente por src/build.mjs
  */`;
 
@@ -58,7 +58,7 @@ fs.writeFileSync(path.join(distDir, 'content.js'), iifeBody, 'utf8');
 const userscriptHeader = `// ==UserScript==
 // @name         PokeIdle Companion — Grind & QoL
 // @namespace    https://pokeidle.io/
-// @version      1.8.0
+// @version      1.14.0
 // @description  Cura automática no Centro Pokémon, retorno à hunt, otimizador de XP, captura por alvo e treino de equipe para pokeidle.io
 // @match        https://pokeidle.io/app*
 // @match        https://www.pokeidle.io/app*

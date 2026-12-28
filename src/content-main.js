@@ -6,7 +6,7 @@ import { tickCenterRecovery } from './modules/center-recovery.js';
 import { tickTelemetry, computeLiveMetrics, tickAutoAdvanceHunt } from './modules/xp-grind.js';
 import { ensureCaptureObservers, handleTargetCaptured } from './modules/target-capture.js';
 import { tickTeamRotation, tickAutoEvolve } from './modules/team-trainer.js';
-import { runDuplicateStorage } from './modules/duplicate-keeper.js';
+import { runDuplicateStorage, runBoxUpgrades } from './modules/duplicate-keeper.js';
 import { tickDailyPass, tickFreePrey, applyEcoMode } from './modules/extras-qol.js';
 import { loadSpeciesTypeCatalog } from './modules/hunt-advisor.js';
 import { createHudController } from './ui/hud.js';
@@ -56,11 +56,14 @@ export function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.
     lastTeamSwapAt: 0,
     nextEvolveCheckAt: 0,
     lastDuplicateRunAt: 0,
+    lastBoxUpgradeAt: 0,
+    failedBoxUpgradeUntil: new Map(),
     duplicateRunBusy: false,
     lastPreyCheckAt: 0,
     visitedTopCatch: [],
     queueIndex: 0,
     events: [],
+    captureHistory: [],
     timers: [],
     bridge: {
       socketReady: false,
@@ -78,6 +81,8 @@ export function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.
       teamDetails: [],
       collectionDetails: [],
       boxBestBySpecies: {},
+      boxSameSpeciesCandidates: [],
+      pokemonMeta: {},
       combatLeftMs: 0,
       queue: null,
     },
@@ -90,6 +95,7 @@ export function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.
       teamSwaps: 0,
       evolutions: 0,
       duplicatesStored: 0,
+      boxUpgrades: 0,
     },
   };
 
@@ -201,21 +207,39 @@ export function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.
     if (data.boxBestBySpecies && typeof data.boxBestBySpecies === 'object') {
       state.bridge.boxBestBySpecies = data.boxBestBySpecies;
     }
+    if (Array.isArray(data.boxSameSpeciesCandidates)) {
+      state.bridge.boxSameSpeciesCandidates = data.boxSameSpeciesCandidates;
+    }
+    if (data.pokemonMeta && typeof data.pokemonMeta === 'object') {
+      state.bridge.pokemonMeta = data.pokemonMeta;
+    }
     if (data.combatLeftMs != null) state.bridge.combatLeftMs = Number(data.combatLeftMs) || 0;
     if ('queue' in data) state.bridge.queue = data.queue || null;
 
     if (state.bridge.queue?.active) {
       if (state.bridge.queue.stage === 'waiting_combat') {
         const s = state.bridge.queue.combatLeftMs > 0 ? ` (${(state.bridge.queue.combatLeftMs / 1000).toFixed(1)}s)` : '';
-        const dest = state.bridge.queue.mode === 'switch_hunt' ? 'trocar de rota' : 'ir ao Centro';
+        const dest =
+          state.bridge.queue.mode === 'switch_hunt'
+            ? 'trocar de rota'
+            : state.bridge.queue.mode === 'team_ops_and_return'
+              ? 'trocar equipe no Centro'
+              : 'ir ao Centro';
         state.lastNote = `⏳ Na fila: aguardando sair de combate${s} p/ ${dest}...`;
       } else if (state.bridge.queue.stage === 'going_center') {
-        state.lastNote = '🏥 Fora de combate! Indo ao Centro Pokémon...';
+        state.lastNote =
+          state.bridge.queue.mode === 'team_ops_and_return'
+            ? '🏥 Fora de combate! Indo ao Centro atualizar equipe...'
+            : '🏥 Fora de combate! Indo ao Centro Pokémon...';
+      } else if (state.bridge.queue.stage === 'swapping_team') {
+        state.lastNote = '⬆️ Trocando Pokémon do Box na Equipe...';
       } else if (state.bridge.queue.stage === 'healing' || state.bridge.queue.stage === 'returning') {
         state.lastNote =
           state.bridge.queue.mode === 'switch_hunt'
             ? '🚀 Entrando na rota selecionada...'
-            : '✨ Curando equipe no Centro e retornando à hunt...';
+            : state.bridge.queue.mode === 'team_ops_and_return'
+              ? '🚀 Equipe atualizada! Voltando para a hunt...'
+              : '✨ Curando equipe no Centro e retornando à hunt...';
       }
       hud?.render();
       return;
@@ -289,6 +313,20 @@ export function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.
       state.centerDetectedAt = null;
       ctx.pushEvent('ok', '🏥 Chegou ao Centro Pokémon e curou a equipe!');
       ctx.setNote('Parado no Centro Pokémon com HP cheio.');
+    } else if (data.kind === 'teamOpsDone') {
+      state.centerDetectedAt = null;
+      state.lastBoxUpgradeAt = Date.now();
+      const suffix = data.slug ? ' e de volta à hunt!' : ' no Centro Pokémon!';
+      ctx.pushEvent('ok', `✅ ${data.label || 'Equipe atualizada'}${suffix}`);
+      ctx.setNote(`✅ Equipe atualizada${suffix}`);
+    } else if (data.kind === 'teamOpsWarn') {
+      state.lastBoxUpgradeAt = Date.now();
+      if (data.boxId) {
+        // Coloca este Pokémon do Box em pausa de 5 minutos para impedir loop Centro <-> Hunt!
+        state.failedBoxUpgradeUntil.set(String(data.boxId), Date.now() + 5 * 60 * 1000);
+      }
+      ctx.pushEvent('warn', `⚠️ Troca pausada (5 min): ${data.reason || 'remoção cancelada por segurança.'}`);
+      ctx.setNote(`⚠️ ${data.reason || 'Troca pausada por segurança.'}`);
     } else if (data.kind === 'healedNeedDomReturn') {
       void tickCenterRecovery(ctx, { immediate: true });
     } else if (data.kind === 'queueCancelled') {
@@ -318,10 +356,20 @@ export function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.
     } else if (data.kind === 'capturado' && data.species) {
       state.lastBridgeCaptureAt = Date.now();
       state.stats.captures++;
+      const time = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      state.captureHistory.unshift({
+        time,
+        species: data.species,
+        level: data.level || data.pokemon?.level || 1,
+        shiny: Boolean(data.shiny || data.pokemon?.shiny),
+        pokemon: data.pokemon || null,
+      });
+      if (state.captureHistory.length > 30) state.captureHistory.length = 30;
       if (data.shiny) {
         ctx.pushEvent('shiny', `✨ SHINY CAPTURADO: ${data.species} (Nv ${data.level})!`);
       }
       void handleTargetCaptured(ctx, data.species, data.pokemon || null);
+      hud?.render();
     }
   };
 
@@ -373,12 +421,13 @@ export function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.
     }, 1800)
   );
 
-  // Loop médio (5s): rotação de equipe, evolução e guardar repetidos
+  // Loop médio (5s): rotação de equipe, evolução, promoção do Box e guardar repetidos
   state.timers.push(
     setInterval(() => {
       if (!state.alive) return;
       tickTeamRotation(ctx);
       void tickAutoEvolve(ctx);
+      void runBoxUpgrades(ctx, { force: false });
       void runDuplicateStorage(ctx, { force: false });
     }, 5000)
   );
@@ -404,8 +453,8 @@ export function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.
       location: hunt
         ? `${hunt.targetName} · Nv ${hunt.targetLevel}`
         : dom.isAtPokemonCenter()
-        ? '🏥 Centro Pokémon'
-        : 'Fora de hunt',
+          ? '🏥 Centro Pokémon'
+          : 'Fora de hunt',
       xpPerHour: metrics.xpPerHour > 0 ? formatCompactPt(metrics.xpPerHour) : '—',
       targetSummary:
         config.capture.targetModeEnabled && config.capture.targetSpecies.trim()

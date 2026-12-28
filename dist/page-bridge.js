@@ -17,6 +17,8 @@
   let combatFreeAtLocalMs = 0;
   let officialRaterFn = null;
   let officialRaterLoading = false;
+  let pokemonsMetaDirty = true;
+  let lastServerError = '';
 
   const ensureOfficialRater = () => {
     if (officialRaterFn || officialRaterLoading) return;
@@ -51,6 +53,7 @@
               return null;
             }
           };
+          pokemonsMetaDirty = true;
           emitState(false);
         }
       } catch {
@@ -99,27 +102,51 @@
     const collectionDetails = [];
     const teamSpeciesIds = new Set(teamDetails.map((p) => p.speciesId).filter((id) => id != null));
     const boxBestBySpecies = {};
+    const boxBestByMetric = new Map();
 
     for (const p of all) {
       if (!p || p.slot != null) continue;
       const inCollection = Boolean(
         p.naColecao || p.colecao || p.travado || gameState.lockedIds.has(String(p.id))
       );
+      const isTeamSpecies = teamSpeciesIds.size > 0 && teamSpeciesIds.has(p.speciesId);
+      if (!inCollection && !isTeamSpecies) continue;
+
+      const c = compactPoke(p);
       if (inCollection) {
-        collectionDetails.push(compactPoke(p));
+        collectionDetails.push(c);
       }
-      if (teamSpeciesIds.size > 0 && teamSpeciesIds.has(p.speciesId)) {
-        const c = compactPoke(p);
+      if (isTeamSpecies && !c.anunciado && !c.ehTeste) {
         const key = String(p.speciesId);
         const cur = boxBestBySpecies[key];
-        const metric = (x) => (x.nota != null ? x.nota * 100 : Number(x.iv || 0));
-        if (!cur || metric(c) > metric(cur)) {
+        const rankMetric = (x) => (x.nota != null ? x.nota * 100 : Number(x.iv || 0));
+        if (!cur || rankMetric(c) > rankMetric(cur)) {
           boxBestBySpecies[key] = c;
+        }
+        // Guarda o melhor candidato do Box por espécie em cada critério (rank, iv, level, potencia)
+        const metricPickers = [
+          ['rank', rankMetric(c)],
+          ['iv', Number(c.iv || 0)],
+          ['level', Number(c.level || 1)],
+          ['potencia', Number(c.potencia || 1) * 1000 + rankMetric(c)],
+        ];
+        for (const [mName, val] of metricPickers) {
+          const mk = `${key}:${mName}`;
+          const prev = boxBestByMetric.get(mk);
+          if (!prev || val > prev.val) {
+            boxBestByMetric.set(mk, { val, poke: c });
+          }
         }
       }
     }
 
-    return { teamDetails, collectionDetails, boxBestBySpecies };
+    const boxCandidatesMap = new Map();
+    for (const entry of boxBestByMetric.values()) {
+      boxCandidatesMap.set(String(entry.poke.id), entry.poke);
+    }
+    const boxSameSpeciesCandidates = [...boxCandidatesMap.values()];
+
+    return { teamDetails, collectionDetails, boxBestBySpecies, boxSameSpeciesCandidates };
   };
 
   // Fila ativa: { mode: 'heal_and_return' | 'go_center_only', stage: 'waiting_combat' | 'going_center' | 'healing' | 'returning', returnSlug, startedAt, lastSendAt, healedAt }
@@ -177,13 +204,55 @@
       mode: queue.mode,
       stage: queue.stage,
       returnSlug: queue.returnSlug || null,
+      label: queue.label || null,
       combatLeftMs: Math.max(0, Math.round(combatFreeAtLocalMs - now)),
     };
   };
 
+  const buildAllPokemonMeta = () => {
+    const out = {};
+    for (const p of gameState.pokemons.values()) {
+      if (!p || p.id == null) continue;
+      const nota =
+        typeof p.nota === 'number' && Number.isFinite(p.nota)
+          ? p.nota
+          : officialRaterFn
+          ? officialRaterFn(p)
+          : null;
+      const ivsArr =
+        p.ivs && typeof p.ivs === 'object'
+          ? [
+              Number(p.ivs.hp ?? 0),
+              Number(p.ivs.atk ?? 0),
+              Number(p.ivs.def ?? 0),
+              Number(p.ivs.spAtk ?? p.ivs.spa ?? 0),
+              Number(p.ivs.spDef ?? p.ivs.spd ?? 0),
+              Number(p.ivs.speed ?? p.ivs.spe ?? 0),
+            ]
+          : null;
+      const inCol = Boolean(
+        p.naColecao || p.colecao || p.travado || gameState.lockedIds.has(String(p.id))
+      );
+      out[String(p.id)] = [
+        p.iv != null ? Number(p.iv) : null,
+        p.potencia != null ? Number(p.potencia) : null,
+        p.qualidade ?? p.quality ?? null,
+        nota,
+        p.shiny ? 1 : 0,
+        p.nome || '',
+        Number(p.level) || 1,
+        p.slot != null ? Number(p.slot) : null,
+        p.speciesId ?? null,
+        ivsArr,
+        inCol ? 1 : 0,
+      ];
+    }
+    return out;
+  };
+
   const emitState = (includeHunts = false) => {
     const hpInfo = computeTeamHpSummary();
-    const { teamDetails, collectionDetails, boxBestBySpecies } = buildTeamAndBoxBest();
+    const { teamDetails, collectionDetails, boxBestBySpecies, boxSameSpeciesCandidates } = buildTeamAndBoxBest();
     const payload = {
       socketReady: Boolean(activeWs && activeWs.readyState === 1),
       hasState: gameState.hasState,
@@ -202,10 +271,15 @@
       teamDetails,
       collectionDetails,
       boxBestBySpecies,
+      boxSameSpeciesCandidates,
       queue: getQueueSnapshot(),
     };
     if (includeHunts && huntsCatalog.length > 0) {
       payload.hunts = huntsCatalog;
+    }
+    if (includeHunts || pokemonsMetaDirty) {
+      payload.pokemonMeta = buildAllPokemonMeta();
+      pokemonsMetaDirty = false;
     }
     emitToContent('__pih_state', payload);
   };
@@ -268,8 +342,13 @@
         return;
       }
 
-      // Se já curou e voltou para a hunt com sucesso!
-      if (queue.healedAt > 0) {
+      // Se já curou/trocou equipe e voltou para a hunt com sucesso!
+      if (queue.mode === 'team_ops_and_return' && queue.opsDoneAt > 0) {
+        const doneSlug = gameState.huntSlug || queue.returnSlug || '';
+        stopQueue({ kind: 'teamOpsDone', slug: doneSlug, label: queue.label || '', boxIds: queue.boxIds || [] });
+        return;
+      }
+      if (queue.mode !== 'team_ops_and_return' && queue.healedAt > 0) {
         const doneSlug = gameState.huntSlug || queue.returnSlug || '';
         stopQueue({ kind: 'healTripDone', slug: doneSlug });
         return;
@@ -282,6 +361,7 @@
         // Atualiza contagem regressiva na UI a cada ~400ms
         if (now - (queue.lastUiEmitAt || 0) >= 400) {
           queue.lastUiEmitAt = now;
+          pokemonsMetaDirty = true;
           emitState(false);
         }
         return;
@@ -306,6 +386,108 @@
 
       if (queue.mode === 'go_center_only') {
         stopQueue({ kind: 'goCenterDone' });
+      }
+      return;
+    }
+
+    // Etapa 2.5: Modo `team_ops_and_return` -> executa as trocas de equipe/Box no Centro Pokémon!
+    if (queue.mode === 'team_ops_and_return') {
+      if (now - queue.healedAt < 300) return;
+      const ops = Array.isArray(queue.ops) ? queue.ops : [];
+      if (queue.opIdx < ops.length) {
+        const nextFrame = ops[queue.opIdx];
+
+        // Segurança 1: se o frame exige que o Pokémon esteja na Coleção antes de mover p/ equipe, aguarda confirmação
+        if (nextFrame && nextFrame._requireInCollectionId != null) {
+          const reqId = nextFrame._requireInCollectionId;
+          const pkInState =
+            gameState.pokemons.get(reqId) ||
+            gameState.pokemons.get(Number(reqId)) ||
+            gameState.pokemons.get(String(reqId));
+          const inCollection = Boolean(
+            gameState.lockedIds.has(String(reqId)) ||
+              pkInState?.naColecao ||
+              pkInState?.colecao ||
+              pkInState?.travado ||
+              pkInState?.slot != null
+          );
+          if (!inCollection) {
+            if (!queue.waitGuardSince) queue.waitGuardSince = now;
+            if (now - queue.waitGuardSince < 1800) {
+              return;
+            }
+            queue.waitGuardSince = 0;
+            queue.opIdx++;
+            emitToContent('__pih_battle_ev', {
+              kind: 'teamOpsWarn',
+              boxId: String(reqId),
+              reason: lastServerError || 'Não foi possível mover o Pokémon do Depósito para a Coleção.',
+            });
+            return;
+          }
+          queue.waitGuardSince = 0;
+        }
+
+        // Segurança 2: se o frame exige que o Pokémon promovido já esteja confirmado na equipe pelo servidor,
+        // aguarda até 1.8s pela confirmação; se não entrou no time, ABORTA a remoção do antigo!
+        if (nextFrame && nextFrame._requireInTeamId != null) {
+          const reqId = nextFrame._requireInTeamId;
+          const pkInState =
+            gameState.pokemons.get(reqId) ||
+            gameState.pokemons.get(Number(reqId)) ||
+            gameState.pokemons.get(String(reqId));
+          const confirmedInTeam = Boolean(pkInState && pkInState.slot != null);
+          if (!confirmedInTeam) {
+            if (!queue.waitGuardSince) queue.waitGuardSince = now;
+            if (now - queue.waitGuardSince < 1800) {
+              return;
+            }
+            // Não confirmou entrada no time -> pula este frame para NUNCA remover o Pokémon do usuário sem substituto!
+            queue.waitGuardSince = 0;
+            queue.opIdx++;
+            emitToContent('__pih_battle_ev', {
+              kind: 'teamOpsWarn',
+              boxId: String(reqId),
+              reason: lastServerError || 'O Pokémon do Box não entrou no time; remoção cancelada por segurança.',
+            });
+            return;
+          }
+          queue.waitGuardSince = 0;
+        }
+
+        if (now - (queue.lastOpSentAt || 0) >= 320) {
+          queue.stage = 'swapping_team';
+          queue.lastOpSentAt = now;
+          queue.opIdx++;
+          if (nextFrame && nextFrame.t) {
+            const cleanFrame = { ...nextFrame };
+            delete cleanFrame._requireInTeamId;
+            delete cleanFrame._requireInCollectionId;
+            lastServerError = '';
+            sendToGameWs(cleanFrame);
+          }
+          emitState(false);
+        }
+        return;
+      }
+      if (queue.opsDoneAt === 0) {
+        queue.opsDoneAt = now;
+        emitState(false);
+        return;
+      }
+      if (now - queue.opsDoneAt < 360) return;
+
+      const slug = queue.returnSlug;
+      if (!slug) {
+        stopQueue({ kind: 'teamOpsDone', slug: null, label: queue.label || '', boxIds: queue.boxIds || [] });
+        return;
+      }
+      if (now < combatFreeAtLocalMs) return;
+      if (queue.stage !== 'returning' || now - (queue.lastSendAt || 0) >= 1100) {
+        queue.stage = 'returning';
+        queue.lastSendAt = now;
+        sendToGameWs({ t: 'hunt.select', slug: String(slug) });
+        emitState(false);
       }
       return;
     }
@@ -337,12 +519,21 @@
     }
   };
 
-  const startQueue = (mode, returnSlug = null) => {
-    const fallbackSlug = returnSlug || gameState.huntSlug || gameState.lastActiveHuntSlug || null;
+  const startQueue = (mode, returnSlug = null, extra = null) => {
+    const fallbackSlug =
+      mode === 'team_ops_and_return'
+        ? returnSlug
+        : returnSlug || gameState.huntSlug || gameState.lastActiveHuntSlug || null;
     queue = {
       mode,
       stage: gameState.noCentro ? 'healing' : Date.now() < combatFreeAtLocalMs ? 'waiting_combat' : mode === 'switch_hunt' ? 'returning' : 'going_center',
-      returnSlug: mode === 'heal_and_return' || mode === 'switch_hunt' ? fallbackSlug : null,
+      returnSlug: mode === 'heal_and_return' || mode === 'switch_hunt' || mode === 'team_ops_and_return' ? fallbackSlug : null,
+      ops: Array.isArray(extra?.ops) ? extra.ops : [],
+      boxIds: Array.isArray(extra?.boxIds) ? extra.boxIds : [],
+      opIdx: 0,
+      lastOpSentAt: 0,
+      opsDoneAt: 0,
+      label: extra?.label ? String(extra.label) : '',
       startedAt: Date.now(),
       lastSendAt: 0,
       lastUiEmitAt: 0,
@@ -407,6 +598,7 @@
       for (const p of patch.pokemons) {
         if (p && p.id != null) gameState.pokemons.set(p.id, { ...p });
       }
+      pokemonsMetaDirty = true;
     }
     if (Array.isArray(patch.pkMud)) {
       for (const delta of patch.pkMud) {
@@ -414,11 +606,13 @@
         const prev = gameState.pokemons.get(delta.id) || {};
         gameState.pokemons.set(delta.id, { ...prev, ...delta });
       }
+      if (patch.pkMud.length > 0) pokemonsMetaDirty = true;
     }
     if (Array.isArray(patch.pkFora)) {
       for (const id of patch.pkFora) {
         gameState.pokemons.delete(id);
       }
+      if (patch.pkFora.length > 0) pokemonsMetaDirty = true;
     }
   };
 
@@ -469,6 +663,7 @@
     if (msg.t === 'erro') {
       // Caso o servidor informe "em combate — espere 2.6s sem tomar nem dar dano", sincroniza o tempo exato e mantém na fila!
       const errTxt = String(msg.msg || msg.erro || '');
+      if (errTxt) lastServerError = errTxt;
       const waitMatch = errTxt.match(/espere\s+([\d.,]+)\s*s/i);
       if (waitMatch) {
         const sec = parseFloat(waitMatch[1].replace(',', '.'));
@@ -576,6 +771,9 @@
       startQueue('switch_hunt', String(req.slug));
     } else if (req.cmd === 'goCenter.queue') {
       startQueue('go_center_only', null);
+    } else if (req.cmd === 'teamOps.queue' && Array.isArray(req.ops) && req.ops.length > 0) {
+      const slug = req.returnSlug !== undefined ? req.returnSlug : (gameState.noCentro ? null : (gameState.huntSlug || gameState.lastActiveHuntSlug || null));
+      startQueue('team_ops_and_return', slug, { ops: req.ops, label: req.label || '', boxIds: req.boxIds || [] });
     } else if (req.cmd === 'queue.cancel') {
       stopQueue({ kind: 'queueCancelled' });
     } else if (req.cmd === 'centro.curar') {

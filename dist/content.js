@@ -1,5 +1,5 @@
 /**
- * PokeIdle Companion — Grind & QoL v1.8.0
+ * PokeIdle Companion — Grind & QoL v1.14.0
  * Gerado automaticamente por src/build.mjs
  */
 (() => {
@@ -224,6 +224,7 @@ const DEFAULT_CONFIG = {
     minTrainHpPct: 75,
     autoEvolve: false,
     autoStoreDuplicates: false,
+    autoUpgradeFromBox: false,
     duplicateCriterion: 'rank', // 'rank' | 'iv' | 'level' | 'potencia'
     duplicateScope: 'team', // 'team' | 'collection' | 'both'
     duplicateProtectShiny: true,
@@ -1473,6 +1474,70 @@ function rankHuntsForPokemon(
     .sort((a, b) => b.score - a.score || b.offMult - a.offMult || b.nivel - a.nivel);
 }
 
+/**
+ * Lista todas as espécies disponíveis nas hunts liberadas, ordenadas alfabeticamente,
+ * associando cada espécie à melhor rota liberada onde ela aparece (maior peso de spawn).
+ */
+function listCatchableTargetSpecies(hunts, { trainerLevel = 1, unlockedSlugs = [] } = {}) {
+  const list = Array.isArray(hunts) ? hunts : [];
+  const safeTrainerLv = Math.max(1, Number(trainerLevel) || 1);
+  const bySpecies = new Map();
+
+  for (const h of list) {
+    if (!isCatalogHuntUnlocked(h, safeTrainerLv, unlockedSlugs)) continue;
+    const huntLv = Math.max(1, Number(h.nivel) || 1);
+    const speciesList =
+      Array.isArray(h.especies) && h.especies.length > 0
+        ? h.especies
+        : h.nome
+        ? [{ pokeId: null, nome: h.nome, pontos: 1 }]
+        : [];
+
+    for (const sp of speciesList) {
+      const rawName = String(sp?.nome || '').trim();
+      const key = normalizeText(rawName);
+      if (!key) continue;
+      const pontos = Math.max(1, Number(sp?.pontos) || 1);
+      const cur = bySpecies.get(key);
+      const isBetter =
+        !cur ||
+        pontos > cur.points ||
+        (pontos === cur.points && huntLv < cur.bestHuntLevel);
+
+      if (isBetter) {
+        bySpecies.set(key, {
+          name: rawName,
+          norm: key,
+          pokeId: sp?.pokeId ?? null,
+          bestSlug: String(h.slug),
+          bestHuntName: String(h.nome || h.slug),
+          bestHuntLevel: huntLv,
+          bestArea: String(h.regiao || h.area || 'Kanto'),
+          points: pontos,
+        });
+      }
+    }
+  }
+
+  return [...bySpecies.values()].sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+}
+
+/**
+ * Encontra a melhor hunt liberada onde uma espécie-alvo aparece.
+ */
+function findHuntForTargetSpecies(
+  targetSpecies,
+  hunts,
+  { trainerLevel = 1, unlockedSlugs = [] } = {}
+) {
+  const norm = normalizeText(String(targetSpecies || '').split(/[,;\n]/)[0] || '');
+  if (!norm) return null;
+  const all = listCatchableTargetSpecies(hunts, { trainerLevel, unlockedSlugs });
+  const exact = all.find((s) => s.norm === norm);
+  if (exact) return exact;
+  return all.find((s) => s.norm.includes(norm) || norm.includes(s.norm)) || null;
+}
+
 // --- src/modules/pokemon-rater.js ---
 const MAX_TOTAL_IV = 186; // 6 stats × 31
 const RANK_ORDER = ['D', 'C', 'B', 'A', 'S', 'S+'];
@@ -1627,6 +1692,162 @@ function compareWithBoxBest(teamPk, boxBest) {
     level: boxBest.level,
     detail,
     text: `💡 Melhor no Box: Rank ${best.rank} (${detail} · Nv ${boxBest.level ?? '?'})`,
+  };
+}
+
+/**
+ * Compara dois Pokémon lado a lado (Nota, Rank, IV Total, 6 IVs individuais, Potência, Qualidade e Nível).
+ */
+function compareTwoPokemons(pkA, pkB) {
+  if (!pkA || !pkB) return null;
+  const rA = ratePokemonStats(pkA);
+  const rB = ratePokemonStats(pkB);
+
+  const cmpNum = (a, b, eps = 0.001) => {
+    if (a == null || b == null) return { diff: null, winner: 'tie' };
+    const diff = +(a - b).toFixed(3);
+    if (diff > eps) return { diff, winner: 'a' };
+    if (diff < -eps) return { diff, winner: 'b' };
+    return { diff: 0, winner: 'tie' };
+  };
+
+  const notaCmp = cmpNum(rA.nota, rB.nota, 0.005);
+  const scoreCmp = cmpNum(rA.score, rB.score, 0.5);
+  const ivCmp = cmpNum(rA.ivTotal, rB.ivTotal, 0.5);
+  const potCmp = cmpNum(rA.potencia, rB.potencia, 0.1);
+  const qualCmp = cmpNum(rA.qualidade, rB.qualidade, 0.005);
+  const lvCmp = cmpNum(Number(pkA.level) || 1, Number(pkB.level) || 1, 0.1);
+
+  const statDefs = [
+    { key: 'hp', label: 'HP' },
+    { key: 'atk', label: 'Atk' },
+    { key: 'def', label: 'Def' },
+    { key: 'spAtk', label: 'SpA' },
+    { key: 'spDef', label: 'SpD' },
+    { key: 'speed', label: 'Spe' },
+  ];
+
+  const ivs = statDefs.map(({ key, label }) => {
+    const aVal = rA.breakdown ? rA.breakdown[key] : null;
+    const bVal = rB.breakdown ? rB.breakdown[key] : null;
+    const c = cmpNum(aVal, bVal, 0.1);
+    return { key, label, aVal, bVal, diff: c.diff, winner: c.winner };
+  });
+
+  // Vencedor geral: Nota oficial -> Score -> IV Total -> Potência -> Nível
+  const overallWinner =
+    notaCmp.winner !== 'tie'
+      ? notaCmp.winner
+      : scoreCmp.winner !== 'tie'
+      ? scoreCmp.winner
+      : ivCmp.winner !== 'tie'
+      ? ivCmp.winner
+      : potCmp.winner !== 'tie'
+      ? potCmp.winner
+      : lvCmp.winner;
+
+  const summaryParts = [];
+  if (notaCmp.diff != null && Math.abs(notaCmp.diff) >= 0.01) {
+    const absN = Math.abs(notaCmp.diff).toFixed(2).replace('.', ',');
+    summaryParts.push(`+${absN} Nota`);
+  }
+  if (ivCmp.diff != null && Math.abs(ivCmp.diff) >= 1) {
+    summaryParts.push(`+${Math.abs(ivCmp.diff)} IV`);
+  }
+  if (potCmp.diff != null && Math.abs(potCmp.diff) >= 1) {
+    summaryParts.push(`+${Math.abs(potCmp.diff)} Pot.`);
+  }
+
+  let summary = '🤝 Empate técnico nos atributos';
+  if (overallWinner === 'a') {
+    summary = `🏆 ${pkA.nome || 'Pokémon A'} (A) vence${summaryParts.length ? ` (${summaryParts.join(' · ')})` : ''}`;
+  } else if (overallWinner === 'b') {
+    summary = `🏆 ${pkB.nome || 'Pokémon B'} (B) vence${summaryParts.length ? ` (${summaryParts.join(' · ')})` : ''}`;
+  }
+
+  return {
+    a: { pk: pkA, rated: rA },
+    b: { pk: pkB, rated: rB },
+    metrics: {
+      nota: notaCmp,
+      score: scoreCmp,
+      ivTotal: ivCmp,
+      potencia: potCmp,
+      qualidade: qualCmp,
+      level: lvCmp,
+    },
+    ivs,
+    overallWinner,
+    summary,
+  };
+}
+
+/**
+ * Gera um diagnóstico claro em português explicando POR QUE um Pokémon é bom ou fraco
+ * (destacando Potência, Qualidade, IVs e melhores/piores atributos individuais).
+ */
+function diagnosePokemon(pk) {
+  const rated = ratePokemonStats(pk);
+  const reasons = [];
+
+  if (rated.potencia != null) {
+    if (rated.potencia >= 4) reasons.push(`Potência rara (P${rated.potencia})`);
+    else if (rated.potencia === 3) reasons.push('Boa Potência (P3)');
+    else if (rated.potencia === 1) reasons.push('Potência inicial (P1)');
+  }
+
+  if (rated.qualidade != null) {
+    if (rated.qualidade >= 1.45) reasons.push(`Qualidade alta (${rated.qualidade.toFixed(2).replace('.', ',')})`);
+    else if (rated.qualidade < 1.1) reasons.push('Qualidade comum');
+  }
+
+  if (rated.ivPct != null) {
+    if (rated.ivPct >= 78) reasons.push(`IVs ótimos (${rated.ivPct}%)`);
+    else if (rated.ivPct <= 40) reasons.push(`IVs baixos (${rated.ivPct}%)`);
+  }
+
+  let statTip = '';
+  if (rated.breakdown) {
+    const entries = [
+      ['HP', rated.breakdown.hp],
+      ['Atk', rated.breakdown.atk],
+      ['Def', rated.breakdown.def],
+      ['SpA', rated.breakdown.spAtk],
+      ['SpD', rated.breakdown.spDef],
+      ['Spe', rated.breakdown.speed],
+    ].sort((a, b) => b[1] - a[1]);
+    const best1 = entries[0];
+    const best2 = entries[1];
+    const worst = entries[entries.length - 1];
+    statTip = `Melhor: ${best1[0]} ${best1[1]} & ${best2[0]} ${best2[1]} · Menor: ${worst[0]} ${worst[1]}`;
+  }
+
+  let tagText = '➖ Comum';
+  let tagClass = 'tag-mid';
+  if (pk?.shiny) {
+    tagText = '✨ Shiny';
+    tagClass = 'tag-shiny';
+  } else if (rated.rank === 'S+' || rated.rank === 'S') {
+    tagText = '🌟 Excelente';
+    tagClass = 'tag-top';
+  } else if (rated.rank === 'A') {
+    tagText = '✅ Muito Bom';
+    tagClass = 'tag-good';
+  } else if (rated.rank === 'B') {
+    tagText = '👍 Bom';
+    tagClass = 'tag-mid';
+  } else if (rated.rank === 'C' || rated.rank === 'D') {
+    tagText = '♻️ Fraco';
+    tagClass = 'tag-weak';
+  }
+
+  const headline = reasons.length > 0 ? reasons.join(' · ') : rated.verdict;
+  return {
+    rated,
+    headline,
+    statTip,
+    tagText,
+    tagClass,
   };
 }
 
@@ -3137,35 +3358,63 @@ async function runDuplicateStorage(ctx, { force = false } = {}) {
     return { moved: 0 };
   }
 
+  if (state.bridge?.queue?.active) {
+    if (force) ctx.setNote('Já existe uma ação em fila — aguarde concluir ou cancele.');
+    return { moved: 0 };
+  }
+
   state.duplicateRunBusy = true;
   state.lastDuplicateRunAt = now;
   let moved = 0;
 
   try {
     const batch = plan.actions.slice(0, 6);
+    const teamOps = [];
+    const colOps = [];
+    const teamSummaries = [];
+
     for (const act of batch) {
-      if (!state.alive) break;
       if (act.kind === 'team_to_depot') {
         if (act.switchActiveTo != null) {
-          sendBridgeCmd({ cmd: 'team.active', pokemonId: act.switchActiveTo });
-          await pauseMs(240);
+          teamOps.push({ t: 'team.active', pokemonId: act.switchActiveTo });
         }
-        sendBridgeCmd({ cmd: 'team.move', pokemonId: act.pokemon.id, slot: null });
+        teamOps.push({ t: 'team.move', pokemonId: act.pokemon.id, slot: null });
+        teamSummaries.push(`${act.pokemon.nome} Nv ${act.pokemon.level} (${act.reason})`);
+        moved += 1;
       } else if (act.kind === 'collection_to_depot') {
-        sendBridgeCmd({ cmd: 'colecao.mover', pokemonId: act.pokemon.id, para: 'depot' });
+        colOps.push(act);
       }
+    }
+
+    // Coleção -> Depósito não precisa ir ao Centro Pokémon
+    for (const act of colOps) {
+      if (!state.alive) break;
+      sendBridgeCmd({ cmd: 'colecao.mover', pokemonId: act.pokemon.id, para: 'depot' });
       moved += 1;
       state.stats.duplicatesStored = (state.stats.duplicatesStored || 0) + 1;
-      const where = act.kind === 'team_to_depot' ? 'Equipe → Depósito' : 'Coleção → Depósito';
       ctx.pushEvent(
         'ok',
-        `📦 Guardou ${act.pokemon.nome} Nv ${act.pokemon.level} (${where}: ${act.reason})`
+        `📦 Guardou ${act.pokemon.nome} Nv ${act.pokemon.level} (Coleção → Depósito: ${act.reason})`
       );
       await pauseMs(220);
     }
 
-    if (moved > 0) {
-      ctx.setNote(`📦 ${moved} Pokémon repetido(s) mais fraco(s) guardado(s)!`);
+    // Equipe -> Depósito usa a fila segura do Centro Pokémon (sai de combate -> Centro -> guarda -> volta p/ hunt!)
+    if (teamOps.length > 0) {
+      state.stats.duplicatesStored = (state.stats.duplicatesStored || 0) + teamSummaries.length;
+      const label = `Guardar repetido(s): ${teamSummaries.slice(0, 2).join(', ')}`;
+      const returnSlug = state.bridge.noCentro
+        ? null
+        : state.bridge.huntSlug || state.bridge.lastActiveHuntSlug || null;
+      sendBridgeCmd({ cmd: 'teamOps.queue', ops: teamOps, returnSlug, label });
+      ctx.pushEvent('info', `📦 Na fila do Centro para guardar: ${teamSummaries.join(' · ')}`);
+      ctx.setNote(
+        state.bridge.noCentro
+          ? `📦 Guardando ${teamSummaries.length} repetido(s) da equipe...`
+          : `⏳ Na fila: indo ao Centro guardar ${teamSummaries.length} repetido(s) e voltar à hunt...`
+      );
+    } else if (moved > 0) {
+      ctx.setNote(`📦 ${moved} Pokémon repetido(s) guardado(s)!`);
     }
   } finally {
     state.duplicateRunBusy = false;
@@ -3173,6 +3422,270 @@ async function runDuplicateStorage(ctx, { force = false } = {}) {
   }
 
   return { moved };
+}
+
+/**
+ * Planeja promoções automáticas da Box/Coleção para a Equipe:
+ * para cada Pokémon na Equipe, verifica se existe um exemplar da MESMA espécie
+ * fora da equipe (Box/Depósito/Coleção) estritamente mais forte segundo o critério escolhido.
+ */
+function planBoxUpgradesForTeam({
+  teamDetails = [],
+  boxCandidates = [],
+  activeId = null,
+  options = {},
+} = {}) {
+  const criterion = options.criterion || 'rank';
+  const protectShiny = options.protectShiny !== false;
+  const skipBoxIds = options.skipBoxIds instanceof Set ? options.skipBoxIds : new Set();
+
+  const teamList = Array.isArray(teamDetails) ? teamDetails.filter((p) => p && p.id != null) : [];
+  const boxList = Array.isArray(boxCandidates)
+    ? boxCandidates.filter(
+        (p) =>
+          p &&
+          p.id != null &&
+          p.slot == null &&
+          !p.anunciado &&
+          !p.ehTeste &&
+          !skipBoxIds.has(String(p.id))
+      )
+    : [];
+
+  if (teamList.length === 0 || boxList.length === 0) {
+    return { upgrades: [], totalUpgrades: 0 };
+  }
+
+  // Agrupa candidatos do Box por espécie, ordenados do mais forte para o mais fraco
+  const boxBySpecies = new Map();
+  for (const pk of boxList) {
+    // Nunca promover um Pokémon desmaiado para o lugar de um vivo
+    if (pk.hp != null && Number(pk.hp) <= 0) continue;
+    const key = getSpeciesKey(pk);
+    if (!key) continue;
+    if (!boxBySpecies.has(key)) boxBySpecies.set(key, []);
+    boxBySpecies.get(key).push(pk);
+  }
+  for (const arr of boxBySpecies.values()) {
+    arr.sort((a, b) => comparePokemonsByCriterion(a, b, criterion));
+  }
+
+  // Ordena a equipe do mais fraco para o mais forte dentro de cada espécie para melhorar primeiro o pior slot
+  const usedBoxIds = new Set();
+  const usedSlots = new Set(teamList.map((p) => Number(p.slot)).filter((s) => Number.isFinite(s) && s >= 0));
+  const findFreeSlot = () => {
+    for (let s = 0; s < 6; s++) {
+      if (!usedSlots.has(s)) return s;
+    }
+    return null;
+  };
+
+  const upgrades = [];
+
+  for (const teamPk of teamList) {
+    if (protectShiny && teamPk.shiny) continue;
+    const key = getSpeciesKey(teamPk);
+    if (!key) continue;
+    const candidates = boxBySpecies.get(key);
+    if (!candidates || candidates.length === 0) continue;
+
+    const bestBox = candidates.find((c) => !usedBoxIds.has(String(c.id)));
+    if (!bestBox) continue;
+
+    // Só promove se o exemplar do Box for ESTRITAMENTE mais forte no critério principal
+    // (com margem mínima para evitar loop entre Pokémon com mesma nota / empate de arredondamento)
+    const vBox = getMetricVector(bestBox, criterion);
+    const vTeam = getMetricVector(teamPk, criterion);
+    const minDelta = criterion === 'rank' ? 0.5 : 0.001;
+    const strictlyBetterPrimary = vBox[0] > vTeam[0] + minDelta;
+    if (!strictlyBetterPrimary) continue;
+    if (criterion === 'rank') {
+      const nBox = typeof bestBox.nota === 'number' ? bestBox.nota : null;
+      const nTeam = typeof teamPk.nota === 'number' ? teamPk.nota : null;
+      if (nBox != null && nTeam != null && nBox <= nTeam + 0.02) continue;
+    }
+
+    usedBoxIds.add(String(bestBox.id));
+    const targetSlot = Number.isFinite(Number(teamPk.slot)) ? Number(teamPk.slot) : 0;
+    const freeSlot = findFreeSlot();
+    const isActive = activeId != null && String(teamPk.id) === String(activeId);
+
+    // Se há slot livre (< 6 no time), coloca o novo antes de remover o antigo (100% seguro até com 1 Pokémon no time!)
+    // Se o time está cheio (6 slots) e o substituído é o ativo, troca ativo temporariamente para outro vivo
+    let tempActiveId = null;
+    if (freeSlot == null && isActive) {
+      const otherAlive = teamList.find(
+        (t) => String(t.id) !== String(teamPk.id) && (t.hp == null || Number(t.hp) > 0)
+      );
+      if (!otherAlive) continue;
+      tempActiveId = otherAlive.id;
+    }
+
+    upgrades.push({
+      teamPokemon: teamPk,
+      boxPokemon: bestBox,
+      targetSlot,
+      freeSlot,
+      wasActive: isActive,
+      tempActiveId,
+      reason: `${formatMetricSummary(bestBox, criterion)} > ${formatMetricSummary(teamPk, criterion)}`,
+    });
+  }
+
+  return {
+    upgrades,
+    totalUpgrades: upgrades.length,
+  };
+}
+
+function getActiveSkipBoxIds(state) {
+  const map = state?.failedBoxUpgradeUntil;
+  const skip = new Set();
+  if (!(map instanceof Map)) return skip;
+  const now = Date.now();
+  for (const [id, until] of map.entries()) {
+    if (until > now) skip.add(id);
+    else map.delete(id);
+  }
+  return skip;
+}
+function getPendingBoxUpgradeCount(ctx) {
+  const { config, state } = ctx;
+  const plan = planBoxUpgradesForTeam({
+    teamDetails: state.bridge?.teamDetails || [],
+    boxCandidates: state.bridge?.boxSameSpeciesCandidates || [],
+    activeId: state.bridge?.activeId ?? null,
+    options: {
+      criterion: config.team.duplicateCriterion || 'rank',
+      protectShiny: config.team.duplicateProtectShiny !== false,
+      skipBoxIds: getActiveSkipBoxIds(state),
+    },
+  });
+  return plan.totalUpgrades;
+}
+async function runBoxUpgrades(ctx, { force = false } = {}) {
+  const { config, state, dom, sendBridgeCmd } = ctx;
+  if (!state.alive) return { upgraded: 0 };
+  if (!force && (config.paused || !config.team.autoUpgradeFromBox)) return { upgraded: 0 };
+  if (state.duplicateRunBusy) return { upgraded: 0 };
+
+  const now = Date.now();
+  if (!force && now - (state.lastBoxUpgradeAt || 0) < 30000) return { upgraded: 0 };
+  if (!force && (dom.isInSpecialArena() || state.shinyOnScreen || state.bridge?.queue?.active)) {
+    return { upgraded: 0 };
+  }
+
+  if (!state.bridge?.socketReady || !state.bridge?.hasState) {
+    if (force) {
+      ctx.setNote('Aguardando dados da conta — dê F5 (1x) para sincronizar.');
+    }
+    return { upgraded: 0 };
+  }
+
+  if (force && state.failedBoxUpgradeUntil instanceof Map) {
+    state.failedBoxUpgradeUntil.clear();
+  }
+
+  const plan = planBoxUpgradesForTeam({
+    teamDetails: state.bridge.teamDetails || [],
+    boxCandidates: state.bridge.boxSameSpeciesCandidates || [],
+    activeId: state.bridge.activeId ?? null,
+    options: {
+      criterion: config.team.duplicateCriterion || 'rank',
+      protectShiny: config.team.duplicateProtectShiny !== false,
+      skipBoxIds: force ? new Set() : getActiveSkipBoxIds(state),
+    },
+  });
+
+  if (plan.upgrades.length === 0) {
+    if (force) {
+      ctx.setNote('Sua equipe já tem os exemplares mais fortes do Box!');
+    }
+    return { upgraded: 0 };
+  }
+
+  if (state.bridge?.queue?.active) {
+    if (force) ctx.setNote('Já existe uma ação em fila — aguarde concluir ou cancele.');
+    return { upgraded: 0 };
+  }
+
+  state.duplicateRunBusy = true;
+  state.lastBoxUpgradeAt = now;
+  let upgraded = 0;
+
+  try {
+    // Monta os frames de troca e envia pela fila segura do Centro Pokémon
+    // (aguarda sair de combate -> vai ao Centro -> cura -> troca o Pokémon do Box -> volta p/ hunt!)
+    const batch = plan.upgrades.slice(0, 3);
+    const ops = [];
+    const summaries = [];
+    const boxIds = [];
+
+    for (const up of batch) {
+      boxIds.push(String(up.boxPokemon.id));
+      const needsCollectionMove = !up.boxPokemon.naColecao;
+      // Se o exemplar mais forte ainda está no Depósito (fora da Coleção), move para a Coleção antes de colocar no time!
+      if (needsCollectionMove) {
+        ops.push({ t: 'colecao.mover', pokemonId: up.boxPokemon.id, para: 'colecao' });
+      }
+      if (up.freeSlot != null) {
+        const moveInFrame = { t: 'team.move', pokemonId: up.boxPokemon.id, slot: up.freeSlot };
+        if (needsCollectionMove) moveInFrame._requireInCollectionId = up.boxPokemon.id;
+        ops.push(moveInFrame);
+        if (up.wasActive) {
+          ops.push({
+            t: 'team.active',
+            pokemonId: up.boxPokemon.id,
+            _requireInTeamId: up.boxPokemon.id,
+          });
+        }
+        // Só remove o Pokémon antigo do time SE o servidor confirmar que o mais forte realmente entrou!
+        ops.push({
+          t: 'team.move',
+          pokemonId: up.teamPokemon.id,
+          slot: null,
+          _requireInTeamId: up.boxPokemon.id,
+        });
+      } else {
+        if (up.tempActiveId != null) {
+          ops.push({ t: 'team.active', pokemonId: up.tempActiveId });
+        }
+        const removeOldFrame = { t: 'team.move', pokemonId: up.teamPokemon.id, slot: null };
+        if (needsCollectionMove) removeOldFrame._requireInCollectionId = up.boxPokemon.id;
+        ops.push(removeOldFrame);
+        ops.push({ t: 'team.move', pokemonId: up.boxPokemon.id, slot: up.targetSlot });
+        if (up.wasActive) {
+          ops.push({
+            t: 'team.active',
+            pokemonId: up.boxPokemon.id,
+            _requireInTeamId: up.boxPokemon.id,
+          });
+        }
+      }
+      upgraded += 1;
+      summaries.push(`${up.boxPokemon.nome} Nv ${up.boxPokemon.level} (${up.reason})`);
+    }
+
+    if (ops.length > 0) {
+      state.stats.boxUpgrades = (state.stats.boxUpgrades || 0) + upgraded;
+      const returnSlug = state.bridge.noCentro
+        ? null
+        : state.bridge.huntSlug || state.bridge.lastActiveHuntSlug || null;
+      const label = `Promover do Box: ${summaries.slice(0, 2).join(', ')}`;
+      sendBridgeCmd({ cmd: 'teamOps.queue', ops, boxIds, returnSlug, label });
+      ctx.pushEvent('info', `⬆️ Na fila do Centro para promover do Box: ${summaries.join(' · ')}`);
+      ctx.setNote(
+        state.bridge.noCentro
+          ? `⬆️ Promovendo ${upgraded} Pokémon do Box para a Equipe...`
+          : `⏳ Na fila: saindo de combate p/ ir ao Centro trocar pelo mais forte do Box...`
+      );
+    }
+  } finally {
+    state.duplicateRunBusy = false;
+    ctx.renderHud?.();
+  }
+
+  return { upgraded };
 }
 
 // --- src/modules/extras-qol.js ---
@@ -3412,35 +3925,82 @@ const HUD_CSS = `
     all: initial;
     position: fixed;
     z-index: 2147483640;
-    font-family: 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif;
-    font-size: 12px;
+    font-family: 'Inter', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif;
+    font-size: 13px;
     color: #e2e8f0;
     user-select: none;
+    -webkit-font-smoothing: antialiased;
   }
   * {
     box-sizing: border-box;
   }
+
+  /* Custom sleek scrollbars */
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    background: rgba(15, 23, 42, 0.35);
+    border-radius: 999px;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: rgba(148, 163, 184, 0.28);
+    border-radius: 999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgba(148, 163, 184, 0.48);
+  }
+
   .panel {
-    width: 332px;
-    background: rgba(13, 19, 33, 0.95);
-    backdrop-filter: blur(10px);
-    border: 1px solid rgba(96, 165, 250, 0.35);
-    border-radius: 12px;
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.65);
+    width: 540px;
+    max-width: calc(100vw - 24px);
+    background: linear-gradient(180deg, rgba(13, 19, 34, 0.96) 0%, rgba(8, 12, 23, 0.97) 100%);
+    backdrop-filter: blur(18px) saturate(140%);
+    -webkit-backdrop-filter: blur(18px) saturate(140%);
+    border: 1px solid rgba(148, 163, 184, 0.2);
+    border-radius: 16px;
+    box-shadow:
+      0 22px 54px rgba(0, 0, 0, 0.72),
+      0 0 0 1px rgba(59, 130, 246, 0.12),
+      inset 0 1px 0 rgba(255, 255, 255, 0.08);
     overflow: hidden;
     display: flex;
     flex-direction: column;
+    transition: width 0.22s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.2s ease;
   }
+
+  /* Modo minimizado: pílula compacta e discreta */
   .panel.min {
-    width: 240px;
+    width: 268px;
+    border-radius: 14px;
+    box-shadow:
+      0 12px 30px rgba(0, 0, 0, 0.6),
+      inset 0 1px 0 rgba(255, 255, 255, 0.08);
   }
+  .panel.min .tabs,
+  .panel.min .body,
+  .panel.min .foot,
+  .panel.min .sum-metrics,
+  .panel.min #sum-target-row {
+    display: none !important;
+  }
+  .panel.min .head {
+    padding: 8px 12px;
+  }
+  .panel.min .summary-bar {
+    padding: 7px 12px 9px;
+    border-bottom: none;
+    background: rgba(15, 23, 42, 0.55);
+  }
+
   .head {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 8px 10px;
-    background: linear-gradient(135deg, rgba(30, 41, 59, 0.95), rgba(15, 23, 42, 0.95));
-    border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+    padding: 11px 14px;
+    background: linear-gradient(135deg, rgba(30, 41, 59, 0.85) 0%, rgba(15, 23, 42, 0.92) 100%);
+    border-bottom: 1px solid rgba(148, 163, 184, 0.14);
     cursor: grab;
   }
   .head:active {
@@ -3449,80 +4009,110 @@ const HUD_CSS = `
   .brand {
     display: flex;
     align-items: center;
-    gap: 7px;
+    gap: 9px;
     font-weight: 700;
-    font-size: 12.5px;
+    font-size: 13.5px;
+    letter-spacing: -0.15px;
     color: #f8fafc;
   }
+  .brand-ver {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 2px 6px;
+    border-radius: 999px;
+    background: rgba(59, 130, 246, 0.18);
+    border: 1px solid rgba(96, 165, 250, 0.35);
+    color: #93c5fd;
+    letter-spacing: 0.2px;
+  }
   .dot {
-    width: 9px;
-    height: 9px;
+    width: 10px;
+    height: 10px;
     border-radius: 50%;
     background: #22c55e;
-    box-shadow: 0 0 8px #22c55e;
+    box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.2), 0 0 10px #22c55e;
     flex-shrink: 0;
   }
   .dot.paused {
     background: #f59e0b;
-    box-shadow: 0 0 8px #f59e0b;
+    box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.2), 0 0 10px #f59e0b;
   }
   .dot.shiny {
     background: #fde047;
-    box-shadow: 0 0 10px #fde047;
+    box-shadow: 0 0 0 3px rgba(253, 224, 71, 0.28), 0 0 14px #fde047;
   }
   .dot.center {
     background: #38bdf8;
-    box-shadow: 0 0 8px #38bdf8;
+    box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.22), 0 0 10px #38bdf8;
   }
   .head-btns {
     display: flex;
-    gap: 4px;
+    gap: 6px;
   }
   .icon-btn {
     border: 1px solid rgba(148, 163, 184, 0.22);
-    background: rgba(51, 65, 85, 0.55);
-    color: #f1f5f9;
-    height: 22px;
-    min-width: 22px;
-    padding: 0 6px;
-    border-radius: 6px;
-    font-size: 11px;
-    font-weight: 600;
+    background: rgba(51, 65, 85, 0.45);
+    color: #e2e8f0;
+    height: 26px;
+    min-width: 28px;
+    padding: 0 8px;
+    border-radius: 8px;
+    font-size: 12px;
+    font-weight: 700;
     cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: background 0.15s, border-color 0.15s, transform 0.1s;
   }
   .icon-btn:hover {
-    background: rgba(71, 85, 105, 0.85);
+    background: rgba(71, 85, 105, 0.78);
+    border-color: rgba(148, 163, 184, 0.42);
+    color: #ffffff;
+  }
+  .icon-btn:active {
+    transform: translateY(1px);
   }
   .icon-btn.pause-on {
-    background: rgba(245, 158, 11, 0.28);
-    border-color: rgba(251, 191, 36, 0.55);
+    background: rgba(245, 158, 11, 0.25);
+    border-color: rgba(251, 191, 36, 0.6);
     color: #fef3c7;
   }
+
+  /* Summary dashboard */
   .summary-bar {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 4px 8px;
-    padding: 7px 10px;
-    background: rgba(30, 41, 59, 0.52);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 11px 14px;
+    background: rgba(15, 23, 42, 0.52);
     border-bottom: 1px solid rgba(148, 163, 184, 0.12);
-    font-size: 11px;
+  }
+  .sum-hero {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
   }
   .sum-item {
     display: flex;
     justify-content: space-between;
-    gap: 4px;
+    align-items: center;
+    gap: 8px;
     overflow: hidden;
   }
   .sum-item.wide {
-    grid-column: span 2;
+    width: 100%;
   }
   .sum-lbl {
+    font-size: 11px;
+    font-weight: 600;
     color: #94a3b8;
     flex-shrink: 0;
   }
   .sum-val {
+    font-size: 12px;
     color: #f8fafc;
-    font-weight: 600;
+    font-weight: 700;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -3535,96 +4125,150 @@ const HUD_CSS = `
     color: #fbbf24;
   }
   .hp-mini {
-    grid-column: span 2;
-    height: 5px;
-    background: rgba(15, 23, 42, 0.85);
+    width: 100%;
+    height: 6px;
+    background: rgba(15, 23, 42, 0.9);
+    border: 1px solid rgba(148, 163, 184, 0.14);
     border-radius: 999px;
     overflow: hidden;
-    margin-top: 1px;
   }
   .hp-mini-fill {
     height: 100%;
-    background: linear-gradient(90deg, #22c55e, #4ade80);
-    transition: width 0.25s ease;
+    background: linear-gradient(90deg, #16a34a, #4ade80);
+    border-radius: 999px;
+    transition: width 0.28s ease;
+    box-shadow: 0 0 8px rgba(74, 222, 128, 0.35);
   }
   .hp-mini-fill.low {
-    background: linear-gradient(90deg, #ef4444, #f97316);
+    background: linear-gradient(90deg, #dc2626, #f97316);
+    box-shadow: 0 0 8px rgba(239, 68, 68, 0.45);
+  }
+  .sum-metrics {
+    display: grid;
+    grid-template-columns: 1.55fr 1fr 0.95fr;
+    gap: 7px;
+  }
+  .metric-chip {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 6px 9px;
+    border-radius: 10px;
+    background: rgba(30, 41, 59, 0.5);
+    border: 1px solid rgba(148, 163, 184, 0.12);
+    overflow: hidden;
+  }
+  .metric-chip .sum-lbl {
+    font-size: 9.8px;
+    text-transform: uppercase;
+    letter-spacing: 0.45px;
+    color: #64748b;
+  }
+  .metric-chip .sum-val {
+    font-size: 11.8px;
+    text-align: left;
+  }
+  .target-banner {
+    padding: 6px 10px;
+    border-radius: 9px;
+    background: rgba(245, 158, 11, 0.12);
+    border: 1px solid rgba(251, 191, 36, 0.35);
   }
 
-  .panel.min .tabs,
-  .panel.min .body {
-    display: none;
-  }
-
+  /* Segmented pill tabs (6 abas dedicadas) */
   .tabs {
     display: grid;
-    grid-template-columns: repeat(4, 1fr);
-    background: rgba(15, 23, 42, 0.8);
-    border-bottom: 1px solid rgba(148, 163, 184, 0.15);
+    grid-template-columns: repeat(6, 1fr);
+    gap: 4px;
+    padding: 7px 12px;
+    background: rgba(9, 13, 24, 0.72);
+    border-bottom: 1px solid rgba(148, 163, 184, 0.12);
   }
   .tab {
-    border: none;
+    border: 1px solid transparent;
     background: transparent;
     color: #94a3b8;
-    padding: 7px 3px;
-    font-size: 11px;
+    padding: 7px 4px;
+    border-radius: 10px;
+    font-size: 11.2px;
     font-weight: 600;
     cursor: pointer;
-    border-bottom: 2px solid transparent;
-    transition: color 0.15s, background 0.15s;
+    transition: all 0.16s ease;
+    white-space: nowrap;
   }
   .tab:hover {
-    color: #e2e8f0;
-    background: rgba(255, 255, 255, 0.03);
+    color: #f1f5f9;
+    background: rgba(255, 255, 255, 0.05);
   }
   .tab.active {
     color: #ffffff;
-    border-bottom-color: #3b82f6;
-    background: rgba(59, 130, 246, 0.14);
+    background: linear-gradient(135deg, rgba(37, 99, 235, 0.85), rgba(79, 70, 229, 0.85));
+    border-color: rgba(147, 197, 253, 0.35);
+    box-shadow: 0 4px 14px rgba(37, 99, 235, 0.32);
   }
 
+  /* Scrollable body */
   .body {
-    padding: 9px 10px;
-    max-height: 410px;
+    padding: 13px 15px;
+    max-height: 620px;
     overflow-y: auto;
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 11px;
   }
   .pane {
     display: none;
     flex-direction: column;
-    gap: 8px;
+    gap: 11px;
   }
   .pane.active {
     display: flex;
   }
+
+  /* Cards */
   .card {
-    background: rgba(30, 41, 59, 0.45);
-    border: 1px solid rgba(148, 163, 184, 0.14);
-    border-radius: 8px;
-    padding: 8px;
+    background: linear-gradient(180deg, rgba(30, 41, 59, 0.44) 0%, rgba(15, 23, 42, 0.56) 100%);
+    border: 1px solid rgba(148, 163, 184, 0.15);
+    border-radius: 12px;
+    padding: 12px 13px;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 9px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
   }
   .card.highlight {
     border-color: rgba(251, 191, 36, 0.38);
-    background: rgba(251, 191, 36, 0.06);
+    background: linear-gradient(180deg, rgba(251, 191, 36, 0.09) 0%, rgba(15, 23, 42, 0.62) 100%);
   }
   .card-title {
-    font-size: 10.5px;
+    font-size: 11.2px;
     font-weight: 700;
     text-transform: uppercase;
-    letter-spacing: 0.4px;
+    letter-spacing: 0.55px;
     color: #93c5fd;
     display: flex;
     justify-content: space-between;
     align-items: center;
+    gap: 8px;
+    padding-bottom: 4px;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.1);
+  }
+  .card-title > span:last-child:not(:first-child) {
+    font-size: 10.5px;
+    text-transform: none;
+    letter-spacing: 0;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: rgba(15, 23, 42, 0.65);
+    border: 1px solid rgba(148, 163, 184, 0.18);
+    color: #cbd5e1;
   }
   .card.highlight .card-title {
     color: #fcd34d;
+    border-bottom-color: rgba(251, 191, 36, 0.16);
   }
+
   .row {
     display: flex;
     align-items: center;
@@ -3634,229 +4278,272 @@ const HUD_CSS = `
   .grid2 {
     display: grid;
     grid-template-columns: 1fr 1fr;
-    gap: 6px;
+    gap: 8px;
   }
   .field {
     display: flex;
     flex-direction: column;
-    gap: 3px;
+    gap: 4px;
   }
   .field label {
-    font-size: 10.5px;
+    font-size: 11px;
+    font-weight: 600;
     color: #94a3b8;
   }
+
   input[type="text"],
   input[type="number"],
   select,
   textarea {
     width: 100%;
-    background: rgba(15, 23, 42, 0.85);
-    border: 1px solid rgba(148, 163, 184, 0.28);
+    background: rgba(10, 15, 28, 0.85);
+    border: 1px solid rgba(148, 163, 184, 0.24);
     color: #f8fafc;
-    border-radius: 6px;
-    padding: 5px 7px;
-    font-size: 11px;
+    border-radius: 9px;
+    padding: 7px 10px;
+    font-size: 12px;
     font-family: inherit;
     user-select: text;
+    transition: border-color 0.15s, box-shadow 0.15s;
+  }
+  input:hover,
+  select:hover,
+  textarea:hover {
+    border-color: rgba(148, 163, 184, 0.42);
   }
   input:focus,
   select:focus,
   textarea:focus {
     outline: none;
     border-color: #60a5fa;
+    box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.22);
   }
   textarea {
-    min-height: 46px;
-    max-height: 110px;
+    min-height: 58px;
+    max-height: 130px;
     resize: vertical;
   }
+
+  /* Modern sliding pill toggle switches */
   .tog {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    padding: 5px 7px;
-    border-radius: 6px;
-    background: rgba(15, 23, 42, 0.55);
-    border: 1px solid rgba(148, 163, 184, 0.16);
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: rgba(15, 23, 42, 0.56);
+    border: 1px solid rgba(148, 163, 184, 0.14);
     cursor: pointer;
-    font-size: 11px;
+    font-size: 12px;
+    color: #e2e8f0;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  .tog:hover {
+    background: rgba(30, 41, 59, 0.65);
+    border-color: rgba(148, 163, 184, 0.28);
   }
   .tog.on {
-    background: rgba(34, 197, 94, 0.14);
-    border-color: rgba(34, 197, 94, 0.48);
+    background: rgba(16, 185, 129, 0.12);
+    border-color: rgba(52, 211, 153, 0.38);
+    color: #f8fafc;
   }
   .tog span.state {
-    font-size: 10px;
-    font-weight: 700;
-    padding: 1px 6px;
+    position: relative;
+    width: 36px;
+    height: 20px;
     border-radius: 999px;
-    background: rgba(148, 163, 184, 0.18);
-    color: #cbd5e1;
+    background: rgba(71, 85, 105, 0.72);
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    font-size: 0;
+    color: transparent;
+    flex-shrink: 0;
+    transition: background 0.18s ease, border-color 0.18s ease;
+  }
+  .tog span.state::after {
+    content: '';
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: #cbd5e1;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+    transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1), background 0.18s ease;
   }
   .tog.on span.state {
-    background: rgba(34, 197, 94, 0.28);
-    color: #86efac;
+    background: linear-gradient(135deg, #10b981, #22c55e);
+    border-color: rgba(134, 239, 172, 0.55);
   }
+  .tog.on span.state::after {
+    transform: translateX(16px);
+    background: #ffffff;
+  }
+
+  /* Buttons */
   .btn {
-    border: 1px solid rgba(148, 163, 184, 0.25);
-    background: rgba(51, 65, 85, 0.65);
+    border: 1px solid rgba(148, 163, 184, 0.24);
+    background: rgba(51, 65, 85, 0.55);
     color: #f1f5f9;
-    border-radius: 6px;
-    padding: 6px 8px;
-    font-size: 11px;
+    border-radius: 9px;
+    padding: 8px 11px;
+    font-size: 12px;
     font-weight: 600;
     cursor: pointer;
     text-align: center;
+    transition: background 0.15s, border-color 0.15s, transform 0.08s, box-shadow 0.15s;
   }
   .btn:hover {
-    background: rgba(71, 85, 105, 0.9);
+    background: rgba(71, 85, 105, 0.82);
+    border-color: rgba(148, 163, 184, 0.42);
+  }
+  .btn:active {
+    transform: translateY(1px);
   }
   .btn.primary {
-    background: rgba(37, 99, 235, 0.35);
-    border-color: rgba(96, 165, 250, 0.55);
-    color: #eff6ff;
+    background: linear-gradient(135deg, rgba(37, 99, 235, 0.85), rgba(59, 130, 246, 0.85));
+    border-color: rgba(147, 197, 253, 0.45);
+    color: #ffffff;
+    box-shadow: 0 4px 12px rgba(37, 99, 235, 0.26);
   }
   .btn.primary:hover {
-    background: rgba(37, 99, 235, 0.52);
+    background: linear-gradient(135deg, rgba(37, 99, 235, 1), rgba(59, 130, 246, 1));
+    box-shadow: 0 6px 16px rgba(37, 99, 235, 0.38);
   }
   .btn.success {
-    background: rgba(16, 185, 129, 0.25);
-    border-color: rgba(52, 211, 153, 0.5);
+    background: linear-gradient(135deg, rgba(16, 185, 129, 0.35), rgba(34, 197, 94, 0.3));
+    border-color: rgba(52, 211, 153, 0.55);
     color: #ecfdf5;
   }
   .btn.warn {
-    background: rgba(245, 158, 11, 0.26);
-    border-color: rgba(251, 191, 36, 0.6);
+    background: linear-gradient(135deg, rgba(217, 119, 6, 0.38), rgba(245, 158, 11, 0.32));
+    border-color: rgba(251, 191, 36, 0.65);
     color: #fef3c7;
   }
   .btn.warn:hover {
-    background: rgba(245, 158, 11, 0.4);
+    background: linear-gradient(135deg, rgba(217, 119, 6, 0.52), rgba(245, 158, 11, 0.45));
   }
   .btn.sm {
-    padding: 4px 7px;
-    font-size: 10.5px;
+    padding: 6px 10px;
+    font-size: 11.5px;
   }
+
+  /* Team cards */
   .team-list {
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-    max-height: 215px;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 7px;
+    max-height: 360px;
     overflow-y: auto;
+    padding-right: 2px;
   }
   .team-item {
     display: flex;
     flex-direction: column;
-    gap: 3px;
-    padding: 6px 7px;
-    border-radius: 7px;
-    background: rgba(15, 23, 42, 0.65);
+    gap: 4px;
+    padding: 9px 11px;
+    border-radius: 10px;
+    background: rgba(15, 23, 42, 0.68);
     border: 1px solid rgba(148, 163, 184, 0.16);
-    font-size: 11px;
+    font-size: 12px;
     cursor: pointer;
+    transition: border-color 0.15s, background 0.15s, transform 0.1s;
   }
   .team-item:hover {
-    border-color: rgba(96, 165, 250, 0.48);
+    border-color: rgba(96, 165, 250, 0.5);
+    background: rgba(30, 41, 59, 0.72);
   }
   .team-item.active {
-    border-color: rgba(59, 130, 246, 0.7);
-    background: rgba(59, 130, 246, 0.16);
+    border-color: rgba(96, 165, 250, 0.72);
+    background: linear-gradient(135deg, rgba(37, 99, 235, 0.2), rgba(15, 23, 42, 0.78));
+    box-shadow: 0 0 0 1px rgba(59, 130, 246, 0.25);
   }
   .team-top {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 6px;
+    gap: 8px;
   }
   .team-left {
     display: flex;
     align-items: center;
-    gap: 5px;
+    gap: 6px;
     overflow: hidden;
+    font-weight: 600;
+    color: #f8fafc;
   }
   .rank-badge {
-    font-size: 10px;
+    font-size: 10.5px;
     font-weight: 800;
-    padding: 1px 6px;
-    border-radius: 5px;
+    padding: 2px 7px;
+    border-radius: 6px;
     letter-spacing: 0.3px;
     flex-shrink: 0;
   }
-  .rank-splus { background: rgba(250, 204, 21, 0.25); color: #fde047; border: 1px solid rgba(250, 204, 21, 0.65); }
-  .rank-s { background: rgba(168, 85, 247, 0.25); color: #d8b4fe; border: 1px solid rgba(168, 85, 247, 0.6); }
+  .rank-splus { background: rgba(250, 204, 21, 0.22); color: #fde047; border: 1px solid rgba(250, 204, 21, 0.65); }
+  .rank-s { background: rgba(168, 85, 247, 0.24); color: #e9d5ff; border: 1px solid rgba(168, 85, 247, 0.6); }
   .rank-a { background: rgba(34, 197, 94, 0.22); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.55); }
   .rank-b { background: rgba(56, 189, 248, 0.2); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.5); }
   .rank-c { background: rgba(251, 146, 60, 0.2); color: #fdba74; border: 1px solid rgba(251, 146, 60, 0.5); }
   .rank-d { background: rgba(239, 68, 68, 0.22); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.55); }
   .rank-mid { background: rgba(148, 163, 184, 0.18); color: #cbd5e1; border: 1px solid rgba(148, 163, 184, 0.35); }
+
   .team-meta {
-    font-size: 10px;
+    font-size: 11px;
     color: #cbd5e1;
-    line-height: 1.3;
+    line-height: 1.35;
   }
   .team-ivs {
-    font-size: 9.5px;
+    font-size: 10.5px;
     color: #94a3b8;
-    font-family: ui-monospace, Consolas, monospace;
+    font-family: ui-monospace, 'Cascadia Code', Consolas, monospace;
   }
   .team-verdict {
-    font-size: 9.8px;
+    font-size: 10.8px;
     color: #93c5fd;
   }
   .team-box-tip {
-    font-size: 9.8px;
+    font-size: 10.8px;
     color: #fde047;
     font-weight: 600;
   }
   .team-hp {
-    font-size: 10px;
+    font-size: 11px;
     color: #86efac;
-    font-weight: 600;
+    font-weight: 700;
     flex-shrink: 0;
   }
   .team-hp.low {
     color: #fca5a5;
   }
-  .events {
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
-    max-height: 95px;
-    overflow-y: auto;
-    font-size: 10.5px;
-    background: rgba(15, 23, 42, 0.65);
-    padding: 5px 7px;
-    border-radius: 6px;
-  }
-  .ev {
-    color: #cbd5e1;
-    line-height: 1.35;
-  }
-  .ev.ok { color: #86efac; }
-  .ev.warn { color: #fcd34d; }
-  .ev.shiny { color: #fde047; font-weight: 700; }
-  .ev.info { color: #93c5fd; }
 
+  /* Recommendations list */
   .rec-list {
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 6px;
     margin-top: 2px;
   }
   .rec-item {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 6px;
-    padding: 4px 6px;
-    border-radius: 6px;
-    background: rgba(15, 23, 42, 0.62);
+    gap: 8px;
+    padding: 7px 10px;
+    border-radius: 9px;
+    background: rgba(15, 23, 42, 0.66);
     border: 1px solid rgba(148, 163, 184, 0.14);
-    font-size: 10.5px;
+    font-size: 11.5px;
+    transition: border-color 0.15s;
+  }
+  .rec-item:hover {
+    border-color: rgba(96, 165, 250, 0.38);
   }
   .rec-info {
     display: flex;
     flex-direction: column;
+    gap: 2px;
     overflow: hidden;
   }
   .rec-name {
@@ -3868,17 +4555,238 @@ const HUD_CSS = `
   }
   .rec-sub {
     color: #94a3b8;
-    font-size: 9.8px;
+    font-size: 10.8px;
   }
   .mult-good { color: #4ade80; font-weight: 700; }
   .mult-bad { color: #f87171; font-weight: 700; }
   .mult-ok { color: #cbd5e1; font-weight: 600; }
 
-  .foot {
-    padding: 6px 10px;
-    font-size: 10.5px;
-    color: #93c5fd;
+  /* Events log */
+  .events {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-height: 145px;
+    overflow-y: auto;
+    font-size: 11.2px;
+    background: rgba(10, 15, 28, 0.72);
+    border: 1px solid rgba(148, 163, 184, 0.12);
+    padding: 8px 10px;
+    border-radius: 10px;
+  }
+  .ev {
+    color: #cbd5e1;
+    line-height: 1.4;
+  }
+  .ev.ok { color: #86efac; }
+  .ev.warn { color: #fcd34d; }
+  .ev.shiny { color: #fde047; font-weight: 700; }
+  .ev.info { color: #93c5fd; }
+
+  /* Comparator */
+  .cmp-box {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    padding: 9px 10px;
+    border-radius: 10px;
+    background: rgba(10, 15, 28, 0.72);
+    border: 1px solid rgba(148, 163, 184, 0.16);
+  }
+  .cmp-banner {
+    font-size: 11.5px;
+    font-weight: 700;
+    padding: 6px 9px;
+    border-radius: 8px;
+    background: rgba(59, 130, 246, 0.14);
+    border: 1px solid rgba(96, 165, 250, 0.35);
+    color: #dbeafe;
+    text-align: center;
+  }
+  .cmp-banner.win-a {
+    background: rgba(34, 197, 94, 0.14);
+    border-color: rgba(74, 222, 128, 0.42);
+    color: #bbf7d0;
+  }
+  .cmp-banner.win-b {
+    background: rgba(168, 85, 247, 0.16);
+    border-color: rgba(192, 132, 252, 0.45);
+    color: #e9d5ff;
+  }
+  .cmp-table {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .cmp-row {
+    display: grid;
+    grid-template-columns: 1fr 78px 1fr;
+    align-items: center;
+    gap: 6px;
+    font-size: 11.2px;
+    padding: 3px 4px;
+    border-radius: 6px;
+    background: rgba(30, 41, 59, 0.35);
+  }
+  .cmp-row .cmp-lbl {
+    text-align: center;
+    font-size: 10.2px;
+    font-weight: 700;
+    color: #94a3b8;
+    text-transform: uppercase;
+    letter-spacing: 0.3px;
+  }
+  .cmp-val-a {
+    text-align: left;
+    font-weight: 600;
+    color: #cbd5e1;
+  }
+  .cmp-val-b {
+    text-align: right;
+    font-weight: 600;
+    color: #cbd5e1;
+  }
+  .cmp-win {
+    color: #4ade80 !important;
+    font-weight: 800;
+  }
+  .cmp-lose {
+    color: #94a3b8 !important;
+  }
+  .cmp-diff {
+    font-size: 10px;
+    font-weight: 700;
+    margin-left: 4px;
+    opacity: 0.9;
+  }
+  .cmp-iv-row {
+    display: grid;
+    grid-template-columns: 36px 1fr 44px 1fr 36px;
+    align-items: center;
+    gap: 6px;
+    font-size: 10.8px;
+    font-family: ui-monospace, 'Cascadia Code', Consolas, monospace;
+  }
+  .cmp-bar-wrap {
+    height: 6px;
     background: rgba(15, 23, 42, 0.9);
+    border-radius: 999px;
+    overflow: hidden;
+    display: flex;
+  }
+  .cmp-bar-wrap.left {
+    justify-content: flex-end;
+  }
+  .cmp-bar-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: #64748b;
+  }
+  .cmp-bar-fill.win {
+    background: linear-gradient(90deg, #22c55e, #4ade80);
+  }
+  .cmp-bar-fill.win-b {
+    background: linear-gradient(90deg, #a855f7, #c084fc);
+  }
+
+  /* Capture History & Quality Tags */
+  .cap-hist {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    max-height: 170px;
+    overflow-y: auto;
+    padding-right: 2px;
+  }
+  .cap-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 9px;
+    border-radius: 9px;
+    background: rgba(15, 23, 42, 0.68);
+    border: 1px solid rgba(148, 163, 184, 0.14);
+    font-size: 11.2px;
+  }
+  .cap-left {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    overflow: hidden;
+  }
+  .cap-top {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+  .cap-sub {
+    font-size: 10.2px;
+    color: #94a3b8;
+  }
+  .cap-tag {
+    font-size: 9.8px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+    white-space: nowrap;
+  }
+  .cap-tag.tag-top { background: rgba(250, 204, 21, 0.2); color: #fde047; border: 1px solid rgba(250, 204, 21, 0.5); }
+  .cap-tag.tag-good { background: rgba(34, 197, 94, 0.2); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.48); }
+  .cap-tag.tag-mid { background: rgba(148, 163, 184, 0.16); color: #cbd5e1; border: 1px solid rgba(148, 163, 184, 0.35); }
+  .cap-tag.tag-weak { background: rgba(239, 68, 68, 0.18); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.42); }
+  .cap-tag.tag-shiny { background: rgba(253, 224, 71, 0.28); color: #fef08a; border: 1px solid rgba(250, 204, 21, 0.75); }
+
+  /* Stat Guide Grid */
+  .guide-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 7px;
+  }
+  .guide-item {
+    padding: 7px 9px;
+    border-radius: 9px;
+    background: rgba(15, 23, 42, 0.65);
+    border: 1px solid rgba(148, 163, 184, 0.14);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .guide-item b {
+    font-size: 11px;
+    color: #93c5fd;
+  }
+  .guide-item span {
+    font-size: 10.4px;
+    color: #cbd5e1;
+    line-height: 1.35;
+  }
+  .guide-tip {
+    font-size: 10.6px;
+    color: #fcd34d;
+    background: rgba(251, 191, 36, 0.08);
+    border: 1px solid rgba(251, 191, 36, 0.25);
+    border-radius: 8px;
+    padding: 6px 9px;
+    line-height: 1.35;
+  }
+  .cmp-sub {
+    display: block;
+    font-size: 8.8px;
+    font-weight: 500;
+    color: #64748b;
+    text-transform: none;
+    letter-spacing: 0;
+  }
+
+  /* Footer status bar */
+  .foot {
+    padding: 9px 14px;
+    font-size: 11.2px;
+    font-weight: 500;
+    color: #93c5fd;
+    background: rgba(8, 12, 23, 0.92);
     border-top: 1px solid rgba(148, 163, 184, 0.14);
     white-space: nowrap;
     overflow: hidden;
@@ -3921,6 +4829,16 @@ const INLINE_CSS = `
   .${BADGE_CLASS}.mult-good { background: rgba(34, 197, 94, 0.24); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.6); }
   .${BADGE_CLASS}.mult-ok { background: rgba(148, 163, 184, 0.2); color: #e2e8f0; border: 1px solid rgba(148, 163, 184, 0.45); }
   .${BADGE_CLASS}.mult-bad { background: rgba(239, 68, 68, 0.26); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.65); }
+  .${BADGE_CLASS}.pih-box-corner {
+    position: absolute;
+    top: 3px;
+    right: 3px;
+    margin-left: 0;
+    z-index: 4;
+    pointer-events: auto;
+    backdrop-filter: blur(2px);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+  }
 `;
 
 function ensureInlineStyles(doc) {
@@ -3942,7 +4860,7 @@ function disconnectOverlayObservers() {
   overlayObservers.clear();
 }
 
-function ensureObserverOn(key, node, onChange) {
+function ensureObserverOn(key, node, onChange, opts = { childList: true, subtree: true }) {
   if (typeof MutationObserver !== 'function') return;
   const existing = overlayObservers.get(key);
   if (existing?.node === node) return;
@@ -3959,7 +4877,7 @@ function ensureObserverOn(key, node, onChange) {
     if (isMutating) return;
     onChange();
   });
-  observer.observe(node, { childList: true, subtree: true });
+  observer.observe(node, opts);
   overlayObservers.set(key, { node, observer });
 }
 function clearGameOverlays(doc) {
@@ -3969,25 +4887,29 @@ function clearGameOverlays(doc) {
   try {
     doc.querySelectorAll(`.${BADGE_CLASS}`).forEach((el) => el.remove());
     doc.getElementById(INLINE_STYLE_ID)?.remove();
+    // 4) Selos de Rank dentro de modais abertos (Box / Depósito / Coleção / Mochila)
+    syncBoxModalBadges(ctx, doc, reSync);
   } finally {
     isMutating = false;
   }
 }
 
-function buildTooltip(rated, boxTip) {
+function buildTooltip(rated, boxTip, pk = null) {
   const lines = [];
   if (rated) {
-    const parts = [`Rank ${rated.rank}`];
-    if (rated.ivTotal != null) parts.push(`IV ${rated.ivTotal}/186 (${rated.ivPct}%)`);
-    if (rated.potencia != null) parts.push(`P${rated.potencia}`);
-    if (rated.qualidade != null) parts.push(`Q ${rated.qualidade.toFixed(2).replace('.', ',')}`);
-    if (rated.nota != null) parts.push(`Nota ${rated.nota.toFixed(2).replace('.', ',')}`);
-    lines.push(parts.join(' · '));
+    lines.push(`Rank ${rated.rank}${rated.nota != null ? ` · Nota oficial: ${rated.nota.toFixed(2).replace('.', ',')} (resumo geral)` : ''}`);
+    const details = [];
+    if (rated.potencia != null) details.push(`Potência: P${rated.potencia} (mais raro)`);
+    if (rated.qualidade != null) details.push(`Qualidade: ${rated.qualidade.toFixed(2).replace('.', ',')} (mult. base)`);
+    if (rated.ivTotal != null) details.push(`IVs: ${rated.ivTotal}/186 (${rated.ivPct}%)`);
+    if (details.length) lines.push(details.join(' · '));
     if (rated.breakdown) {
       const b = rated.breakdown;
-      lines.push(`HP ${b.hp} · Atk ${b.atk} · Def ${b.def} · SpA ${b.spAtk} · SpD ${b.spDef} · Spe ${b.speed}`);
+      lines.push(`Genes: HP ${b.hp} · Atk ${b.atk} · Def ${b.def} · SpA ${b.spAtk} · SpD ${b.spDef} · Spe ${b.speed}`);
     }
-    if (rated.verdict) lines.push(rated.verdict);
+    const diag = pk ? diagnosePokemon(pk) : null;
+    if (diag?.headline) lines.push(`Resumo: ${diag.headline}`);
+    else if (rated.verdict) lines.push(rated.verdict);
   }
   if (boxTip?.text) lines.push(boxTip.text);
   return lines.join('\n');
@@ -4014,9 +4936,110 @@ function removeBadge(hostEl, slotKey) {
   hostEl.querySelector(`.${BADGE_CLASS}[data-pih-slot="${slotKey}"]`)?.remove();
 }
 
+function extractElementPokemonId(el) {
+  if (!el || typeof el.getAttribute !== 'function') return '';
+  return (
+    el.getAttribute('data-id') ||
+    el.getAttribute('data-pokemon-id') ||
+    el.getAttribute('data-poke-id') ||
+    el.getAttribute('data-pk-id') ||
+    el.getAttribute('data-pid') ||
+    ''
+  );
+}
+
+function getPokeFromMeta(pokemonMeta, id) {
+  const entry = pokemonMeta?.[String(id)];
+  if (!Array.isArray(entry)) return null;
+  return {
+    id,
+    iv: entry[0],
+    potencia: entry[1],
+    qualidade: entry[2],
+    nota: entry[3],
+    shiny: Boolean(entry[4]),
+  };
+}
+
+/**
+ * Injeta selos de Rank (S+..D) em todos os cards/linhas de Pokémon visíveis dentro de modais
+ * (Box, Depósito, Coleção, Mochila, Mercado, etc.) usando os dados reais da ponte.
+ */
+function syncBoxModalBadges(ctx, doc, reSync) {
+  const { state, dom } = ctx;
+  const pokemonMeta = state.bridge?.pokemonMeta;
+  if (!pokemonMeta || typeof pokemonMeta !== 'object') return;
+
+  const modalRoots = dom
+    .$$('.modal-caixa, .modal, #bolsa-corpo, #modal-corpo, [role="dialog"]')
+    .filter((el) => dom.isVisible(el));
+
+  if (modalRoots.length === 0) return;
+
+  // Observa o modal principal aberto para atualizar instantaneamente ao trocar de aba/página/filtro na Box
+  ensureObserverOn('box-modal', modalRoots[0], reSync, { childList: true, subtree: true });
+
+  const idSelector = '[data-id], [data-pokemon-id], [data-poke-id], [data-pk-id], [data-pid]';
+  const seenElements = new Set();
+
+  for (const root of modalRoots) {
+    const candidates = dom.$$(idSelector, root);
+    for (const el of candidates) {
+      if (seenElements.has(el)) continue;
+      seenElements.add(el);
+      if (el.closest?.(`#${SEL.teamList.replace('#', '')}`)) continue;
+
+      const rawId = extractElementPokemonId(el);
+      if (!rawId) continue;
+      const pk = getPokeFromMeta(pokemonMeta, rawId);
+      if (!pk) continue;
+
+      // Evita duplicar selo em botões filhos que repetem o mesmo data-id do card pai
+      let parent = el.parentElement;
+      let hasSameIdAncestor = false;
+      while (parent && parent !== root) {
+        if (extractElementPokemonId(parent) === rawId) {
+          hasSameIdAncestor = true;
+          break;
+        }
+        parent = parent.parentElement;
+      }
+      if (hasSameIdAncestor) continue;
+
+      const rated = ratePokemonStats(pk);
+      if (!rated || rated.score == null) continue;
+
+      const nameHost =
+        dom.$('.pl-nome, .pk-nome, .poke-nome, .dp-nome, .col-nome, .card-nome, .nome', el) || null;
+      const tooltip = buildTooltip(rated, null);
+
+      if (nameHost) {
+        upsertBadge(doc, nameHost, 'box-rank', {
+          text: rated.rank,
+          cls: rated.tierClass,
+          title: tooltip,
+        });
+      } else {
+        // Card/tile compacto sem elemento de nome dedicado: posiciona selo no canto superior direito
+        try {
+          const pos = dom.win?.getComputedStyle?.(el)?.position;
+          if (!pos || pos === 'static') el.style.position = 'relative';
+        } catch {
+          // ignore
+        }
+        upsertBadge(doc, el, 'box-rank', {
+          text: rated.rank,
+          cls: `${rated.tierClass} pih-box-corner`,
+          title: tooltip,
+        });
+      }
+    }
+  }
+}
+
 /**
  * Injeta e mantém estáveis (via MutationObserver síncrono antes do repaint) os selos de Rank (S+..D)
- * na barra da equipe (#time), no Pokémon ativo (#ativo-card) e o multiplicador ao lado de #hud-hunt.
+ * na barra da equipe (#time), no Pokémon ativo (#ativo-card), na Box/Coleção/Depósito e o multiplicador em #hud-hunt.
  */
 function syncGameOverlays(ctx) {
   const { config, state, dom } = ctx;
@@ -4043,6 +5066,7 @@ function syncGameOverlays(ctx) {
     ensureObserverOn('time', timeContainer, reSync);
     ensureObserverOn('ativo', activeCard, reSync);
     if (hudHuntEl) ensureObserverOn('hunt', hudHuntEl, reSync);
+    if (doc.body) ensureObserverOn('body-modals', doc.body, reSync, { childList: true, subtree: false });
 
     const bridgeTeam = state.bridge?.teamDetails || [];
     const boxBestMap = state.bridge?.boxBestBySpecies || {};
@@ -4147,6 +5171,8 @@ function syncGameOverlays(ctx) {
         removeBadge(parent, 'hunt-mult');
       }
     }
+    // 4) Selos de Rank dentro de modais abertos (Box / Depósito / Coleção / Mochila)
+    syncBoxModalBadges(ctx, doc, reSync);
   } finally {
     isMutating = false;
   }
@@ -4162,6 +5188,10 @@ function createHudController(ctx) {
   let shadow = null;
   let panelEl = null;
   let lastManualHuntSig = '';
+  let lastTargetSpeciesSig = '';
+  let lastCompareSig = '';
+  let compareIdA = '';
+  let compareIdB = '';
   const refs = {};
 
   const toggleBool = (obj, key) => {
@@ -4178,6 +5208,7 @@ function createHudController(ctx) {
           <div class="brand">
             <span class="dot" id="pih-dot"></span>
             <span>PokeIdle Companion</span>
+            <span class="brand-ver">v1.14</span>
           </div>
           <div class="head-btns">
             <button class="icon-btn" id="btn-pause" title="Pausar / Retomar">${config.paused ? '▶' : '⏸'}</button>
@@ -4186,24 +5217,28 @@ function createHudController(ctx) {
         </div>
 
         <div class="summary-bar">
-          <div class="sum-item wide">
-            <span class="sum-lbl">Pokémon</span>
-            <span class="sum-val" id="sum-poke">—</span>
+          <div class="sum-hero">
+            <div class="sum-item wide">
+              <span class="sum-lbl">Pokémon</span>
+              <span class="sum-val" id="sum-poke">—</span>
+            </div>
+            <div class="hp-mini"><div class="hp-mini-fill" id="sum-hp-bar" style="width:100%"></div></div>
           </div>
-          <div class="hp-mini"><div class="hp-mini-fill" id="sum-hp-bar" style="width:100%"></div></div>
-          <div class="sum-item wide">
-            <span class="sum-lbl">Local</span>
-            <span class="sum-val" id="sum-loc">—</span>
+          <div class="sum-metrics">
+            <div class="metric-chip">
+              <span class="sum-lbl">Local</span>
+              <span class="sum-val" id="sum-loc">—</span>
+            </div>
+            <div class="metric-chip">
+              <span class="sum-lbl">XP/h</span>
+              <span class="sum-val" id="sum-xph">—</span>
+            </div>
+            <div class="metric-chip">
+              <span class="sum-lbl">Abates/m</span>
+              <span class="sum-val" id="sum-kpm">—</span>
+            </div>
           </div>
-          <div class="sum-item">
-            <span class="sum-lbl">XP/h</span>
-            <span class="sum-val" id="sum-xph">—</span>
-          </div>
-          <div class="sum-item">
-            <span class="sum-lbl">Abates/m</span>
-            <span class="sum-val" id="sum-kpm">—</span>
-          </div>
-          <div class="sum-item wide" id="sum-target-row" style="display:none">
+          <div class="sum-item wide target-banner" id="sum-target-row" style="display:none">
             <span class="sum-lbl">🎯 Alvo</span>
             <span class="sum-val target-tag" id="sum-target">—</span>
           </div>
@@ -4213,6 +5248,8 @@ function createHudController(ctx) {
           <button class="tab" data-tab="grind">⚔️ Grind</button>
           <button class="tab" data-tab="capture">🎯 Captura</button>
           <button class="tab" data-tab="team">🐾 Equipe</button>
+          <button class="tab" data-tab="box">📦 Box</button>
+          <button class="tab" data-tab="compare">⚖️ Comparar</button>
           <button class="tab" data-tab="extras">⚙️ Extras</button>
         </div>
 
@@ -4310,10 +5347,13 @@ function createHudController(ctx) {
                 <span class="state"></span>
               </div>
               <div class="field">
-                <label>Nome do(s) Pokémon (ex: Abra, Pikachu)</label>
+                <label>Pokémon Alvo (rotas liberadas)</label>
                 <div class="row">
-                  <input type="text" id="inp-target-species" placeholder="Digite a espécie..." />
-                  <button class="btn sm" id="btn-use-current-hunt" title="Preencher com o Pokémon da hunt atual">Atual</button>
+                  <select id="sel-target-species" style="flex:1">
+                    <option value="">Carregando Pokémon...</option>
+                  </select>
+                  <button class="btn sm primary" id="btn-go-target-hunt" title="Ir para a rota onde este Pokémon aparece">🗺️ Ir</button>
+                  <button class="btn sm" id="btn-use-current-hunt" title="Selecionar o Pokémon da hunt atual">Atual</button>
                 </div>
               </div>
               <div class="grid2">
@@ -4371,6 +5411,16 @@ function createHudController(ctx) {
                 </select>
               </div>
             </div>
+
+            <div class="card">
+              <div class="card-title">
+                <span>📜 Histórico de Capturas</span>
+                <button class="btn sm" id="btn-clear-caps">Limpar</button>
+              </div>
+              <div class="cap-hist" id="cap-hist-box">
+                <div class="ev">Nenhuma captura registrada nesta sessão ainda.</div>
+              </div>
+            </div>
           </div>
 
           <!-- ABA 3: EQUIPE -->
@@ -4413,19 +5463,26 @@ function createHudController(ctx) {
                 <span class="state"></span>
               </div>
             </div>
+          </div>
 
+          <!-- ABA 4: BOX & REPETIDOS -->
+          <div class="pane" data-pane="box">
             <div class="card">
               <div class="card-title">
-                <span>📦 Guardar Repetidos Mais Fracos</span>
+                <span>📦 Repetidos & Melhor do Box</span>
                 <span id="lbl-dup-count">0 repetidos</span>
               </div>
+              <div class="tog" id="tog-auto-box-up">
+                <span>⬆️ Trazer mais forte do Box p/ Equipe</span>
+                <span class="state"></span>
+              </div>
               <div class="tog" id="tog-auto-dup">
-                <span>Guardar repetidos automaticamente</span>
+                <span>📦 Guardar repetidos automaticamente</span>
                 <span class="state"></span>
               </div>
               <div class="grid2">
                 <div class="field">
-                  <label>Manter o melhor por:</label>
+                  <label>Critério (mais forte por):</label>
                   <select id="sel-dup-criterion">
                     <option value="rank">Melhor Rank / Nota</option>
                     <option value="iv">Maior IV (%)</option>
@@ -4434,7 +5491,7 @@ function createHudController(ctx) {
                   </select>
                 </div>
                 <div class="field">
-                  <label>Onde limpar:</label>
+                  <label>Onde limpar repetidos:</label>
                   <select id="sel-dup-scope">
                     <option value="team">Só da Equipe</option>
                     <option value="both">Equipe + Coleção</option>
@@ -4443,10 +5500,68 @@ function createHudController(ctx) {
                 </div>
               </div>
               <div class="tog" id="tog-dup-shiny">
-                <span>✨ Nunca guardar Shinies</span>
+                <span>✨ Nunca trocar/guardar Shinies</span>
                 <span class="state"></span>
               </div>
-              <button class="btn sm primary" id="btn-run-dup">📦 Guardar Repetidos Agora</button>
+              <div class="grid2">
+                <button class="btn sm primary" id="btn-run-box-up">⬆️ Promover do Box</button>
+                <button class="btn sm" id="btn-run-dup">📦 Guardar Repetidos</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- ABA 5: COMPARAR POKÉMONS -->
+          <div class="pane" data-pane="compare">
+            <div class="card">
+              <div class="card-title">
+                <span>⚖️ Comparar Pokémons (IVs & Stats)</span>
+                <button class="btn sm" id="btn-cmp-best" title="Comparar Pokémon ativo com o melhor da mesma espécie no Box">⚡ Ativo vs Box</button>
+              </div>
+              <div class="grid2">
+                <div class="field">
+                  <label>Pokémon A</label>
+                  <select id="sel-cmp-a">
+                    <option value="">Escolha A...</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label>Pokémon B</label>
+                  <select id="sel-cmp-b">
+                    <option value="">Escolha B...</option>
+                  </select>
+                </div>
+              </div>
+              <div class="cmp-box" id="cmp-result-box">
+                <div class="ev">Selecione dois Pokémon acima para comparar IVs, Nota, Potência e Qualidade lado a lado.</div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-title">
+                <span>📖 Como julgar se um Pokémon é bom?</span>
+                <span>Guia Rápido</span>
+              </div>
+              <div class="guide-grid">
+                <div class="guide-item">
+                  <b>⭐ Nota (N) & Rank (S+..D)</b>
+                  <span>É o <b>resumo oficial</b> do jogo — já pesa tudo junto. Na dúvida, compare sempre pela Nota/Rank primeiro!</span>
+                </div>
+                <div class="guide-item">
+                  <b>⚡ Potência (P1 a P5)</b>
+                  <span>É o atributo <b>mais raro</b>. P3 já é ótimo; P4 e P5 dão um salto enorme de poder e valem muito guardar.</span>
+                </div>
+                <div class="guide-item">
+                  <b>💎 Qualidade (Q)</b>
+                  <span>Multiplicador geral dos status (1,00 é comum · 1,30+ é bom · 1,50+ é excelente).</span>
+                </div>
+                <div class="guide-item">
+                  <b>🧬 IVs (0 a 186 / %)</b>
+                  <span>Soma dos 6 genes (0–31 cada). Acima de 75% é muito bom — mas veja <b>onde</b> estão os pontos!</span>
+                </div>
+              </div>
+              <div class="guide-tip">
+                💡 <b>Qual IV importa mais?</b> Atacante físico (ex: Machop, Growlithe) valoriza <b>Atk + Spe</b>; especial (ex: Abra, Gastly) valoriza <b>SpA + Spe</b>; tanque (ex: Snorlax, Chansey) valoriza <b>HP + Def/SpD</b>.
+              </div>
             </div>
           </div>
 
@@ -4641,10 +5756,42 @@ function createHudController(ctx) {
       ctx.saveConfig();
       render();
     });
-    q('#inp-target-species').addEventListener('input', (e) => {
-      config.capture.targetSpecies = e.target.value;
-      ctx.saveConfig();
-      renderSummaryOnly();
+    q('#sel-target-species').addEventListener('change', (e) => {
+      const val = e.target.value || '';
+      if (config.capture.targetSpecies !== val) {
+        config.capture.targetSpecies = val;
+        config.capture.targetCapturedCount = 0;
+        ctx.saveConfig();
+        render();
+      }
+    });
+    q('#btn-go-target-hunt').addEventListener('click', () => {
+      const sel = q('#sel-target-species');
+      const species = sel?.value || config.capture.targetSpecies || '';
+      if (!species) {
+        ctx.setNote('Escolha um Pokémon alvo no menu primeiro.');
+        return;
+      }
+      const poke = dom.getActivePokemon();
+      const trainerLv = dom.getTrainerInfo()?.level ?? poke?.level ?? 1;
+      const found = findHuntForTargetSpecies(species, state.bridge?.hunts || [], {
+        trainerLevel: trainerLv,
+        unlockedSlugs: state.bridge?.huntsLiberadas || [],
+      });
+      if (!found) {
+        ctx.setNote(`Nenhuma rota liberada encontrada para ${species}.`);
+        return;
+      }
+      if (!config.capture.targetModeEnabled) {
+        config.capture.targetModeEnabled = true;
+        ctx.saveConfig();
+      }
+      void goToRecommendedSlug(
+        ctx,
+        found.bestSlug,
+        `${found.name} → ${found.bestHuntName} (Nv ${found.bestHuntLevel})`
+      );
+      render();
     });
     q('#btn-use-current-hunt').addEventListener('click', () => {
       const hunt = dom.getCurrentHunt();
@@ -4652,6 +5799,7 @@ function createHudController(ctx) {
         config.capture.targetSpecies = hunt.targetName;
         config.capture.targetCapturedCount = 0;
         config.capture.targetModeEnabled = true;
+        lastTargetSpeciesSig = '';
         ctx.saveConfig();
         ctx.setNote(`Alvo definido: ${hunt.targetName}`);
         render();
@@ -4686,6 +5834,27 @@ function createHudController(ctx) {
       config.capture.ballPref = e.target.value;
       ctx.saveConfig();
     });
+    q('#btn-clear-caps').addEventListener('click', () => {
+      state.captureHistory = [];
+      render();
+    });
+    q('#cap-hist-box').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-cmp-cap-id]');
+      if (!btn) return;
+      const capId = btn.dataset.cmpCapId;
+      const bridgeTeam = state.bridge?.teamDetails || [];
+      const activeId = state.bridge?.activeId;
+      const activePk =
+        bridgeTeam.find((p) => activeId != null && String(p.id) === String(activeId)) ||
+        bridgeTeam[0] ||
+        null;
+      compareIdA = activePk ? String(activePk.id) : '';
+      compareIdB = String(capId);
+      config.hud.tab = 'compare';
+      lastCompareSig = '';
+      ctx.saveConfig();
+      render();
+    });
 
     // ABA 3: Equipe
     q('#team-list-box').addEventListener('click', (e) => {
@@ -4714,6 +5883,7 @@ function createHudController(ctx) {
       ctx.saveConfig();
     });
     q('#tog-auto-evolve').addEventListener('click', () => toggleBool(config.team, 'autoEvolve'));
+    q('#tog-auto-box-up').addEventListener('click', () => toggleBool(config.team, 'autoUpgradeFromBox'));
     q('#tog-auto-dup').addEventListener('click', () => toggleBool(config.team, 'autoStoreDuplicates'));
     q('#sel-dup-criterion').addEventListener('change', (e) => {
       config.team.duplicateCriterion = e.target.value || 'rank';
@@ -4726,7 +5896,49 @@ function createHudController(ctx) {
       render();
     });
     q('#tog-dup-shiny').addEventListener('click', () => toggleBool(config.team, 'duplicateProtectShiny'));
+    q('#btn-run-box-up').addEventListener('click', () => void runBoxUpgrades(ctx, { force: true }));
     q('#btn-run-dup').addEventListener('click', () => void runDuplicateStorage(ctx, { force: true }));
+    q('#sel-cmp-a').addEventListener('change', (e) => {
+      compareIdA = e.target.value || '';
+      renderCompareResult();
+    });
+    q('#sel-cmp-b').addEventListener('change', (e) => {
+      compareIdB = e.target.value || '';
+      renderCompareResult();
+    });
+    q('#btn-cmp-best').addEventListener('click', () => {
+      const bridgeTeam = state.bridge?.teamDetails || [];
+      const activeId = state.bridge?.activeId;
+      const activePk =
+        bridgeTeam.find((p) => activeId != null && String(p.id) === String(activeId)) ||
+        bridgeTeam[0] ||
+        null;
+      if (!activePk) {
+        ctx.setNote('Dê F5 (1x) para carregar seus Pokémon no comparador.');
+        return;
+      }
+      compareIdA = String(activePk.id);
+      const boxBest =
+        activePk.speciesId != null
+          ? state.bridge?.boxBestBySpecies?.[String(activePk.speciesId)]
+          : null;
+      if (boxBest && String(boxBest.id) !== compareIdA) {
+        compareIdB = String(boxBest.id);
+      } else {
+        // Senão compara com o 2º Pokémon do time ou outro da mesma espécie
+        const allList = buildAllCompareList();
+        const sameSp = allList.find(
+          (p) =>
+            String(p.id) !== compareIdA &&
+            activePk.speciesId != null &&
+            String(p.speciesId) === String(activePk.speciesId)
+        );
+        const fallback = allList.find((p) => String(p.id) !== compareIdA);
+        compareIdB = sameSp ? String(sameSp.id) : fallback ? String(fallback.id) : '';
+      }
+      lastCompareSig = '';
+      render();
+    });
 
     // ABA 4: Extras
     q('#tog-daily-pass').addEventListener('click', () => toggleBool(config.extras, 'autoDailyPass'));
@@ -4761,6 +5973,129 @@ function createHudController(ctx) {
       state.events = [];
       render();
     });
+  }
+
+  function buildAllCompareList() {
+    const meta = state.bridge?.pokemonMeta || {};
+    const list = [];
+    for (const [id, arr] of Object.entries(meta)) {
+      if (!Array.isArray(arr)) continue;
+      const ivsArr = Array.isArray(arr[9]) ? arr[9] : null;
+      const pk = {
+        id,
+        iv: arr[0],
+        potencia: arr[1],
+        qualidade: arr[2],
+        nota: arr[3],
+        shiny: Boolean(arr[4]),
+        nome: arr[5] || `#${id}`,
+        level: arr[6] || 1,
+        slot: arr[7] != null ? arr[7] : null,
+        speciesId: arr[8] ?? null,
+        ivs: ivsArr
+          ? { hp: ivsArr[0], atk: ivsArr[1], def: ivsArr[2], spAtk: ivsArr[3], spDef: ivsArr[4], speed: ivsArr[5] }
+          : null,
+        naColecao: Boolean(arr[10]),
+      };
+      const rated = ratePokemonStats(pk);
+      list.push({ ...pk, _rated: rated });
+    }
+    // Ordena: Equipe primeiro, depois Coleção, depois Box; dentro de cada grupo por nome e Nota desc
+    const locOrder = (p) => (p.slot != null ? 0 : p.naColecao ? 1 : 2);
+    return list.sort(
+      (a, b) =>
+        locOrder(a) - locOrder(b) ||
+        a.nome.localeCompare(b.nome, 'pt-BR') ||
+        (b._rated?.score ?? 0) - (a._rated?.score ?? 0)
+    );
+  }
+
+  function renderCompareResult() {
+    if (!shadow) return;
+    const box = shadow.querySelector('#cmp-result-box');
+    if (!box) return;
+    const allList = buildAllCompareList();
+    const pkA = allList.find((p) => String(p.id) === String(compareIdA));
+    const pkB = allList.find((p) => String(p.id) === String(compareIdB));
+
+    if (!pkA || !pkB) {
+      box.innerHTML =
+        '<div class="ev">Selecione dois Pokémon acima (ou clique em <b>⚡ Ativo vs Box</b>) para comparar IVs e stats lado a lado.</div>';
+      return;
+    }
+
+    const cmp = compareTwoPokemons(pkA, pkB);
+    if (!cmp) return;
+
+    const bannerCls =
+      cmp.overallWinner === 'a' ? 'win-a' : cmp.overallWinner === 'b' ? 'win-b' : '';
+
+    const fmtNum = (n, dec = 0) =>
+      n == null ? '—' : dec > 0 ? Number(n).toFixed(dec).replace('.', ',') : String(n);
+
+    const rowHtml = (label, sub, valA, valB, winner) => `
+      <div class="cmp-row">
+        <span class="cmp-val-a ${winner === 'a' ? 'cmp-win' : winner === 'b' ? 'cmp-lose' : ''}">${valA}</span>
+        <span class="cmp-lbl">${label}${sub ? `<span class="cmp-sub">${sub}</span>` : ''}</span>
+        <span class="cmp-val-b ${winner === 'b' ? 'cmp-win' : winner === 'a' ? 'cmp-lose' : ''}">${valB}</span>
+      </div>`;
+
+    const rA = cmp.a.rated;
+    const rB = cmp.b.rated;
+    const diagA = diagnosePokemon(pkA);
+    const diagB = diagnosePokemon(pkB);
+    const hasIvs = cmp.ivs.some((s) => s.aVal != null && s.bVal != null);
+
+    const ivBarsHtml = hasIvs
+      ? cmp.ivs
+          .map((s) => {
+            const pctA = Math.min(100, Math.round(((s.aVal || 0) / 31) * 100));
+            const pctB = Math.min(100, Math.round(((s.bVal || 0) / 31) * 100));
+            const diffTxt =
+              s.diff == null || s.diff === 0 ? '=' : s.diff > 0 ? `+${s.diff}` : String(s.diff);
+            const diffColor = s.diff > 0 ? '#4ade80' : s.diff < 0 ? '#c084fc' : '#64748b';
+            return `
+              <div class="cmp-iv-row">
+                <span class="${s.winner === 'a' ? 'cmp-win' : ''}">${s.aVal ?? '—'}</span>
+                <div class="cmp-bar-wrap left"><div class="cmp-bar-fill ${s.winner === 'a' ? 'win' : ''}" style="width:${pctA}%"></div></div>
+                <span class="cmp-lbl" style="text-align:center;font-size:10px;color:#94a3b8">${s.label}<br><b style="color:${diffColor};font-size:9.5px">${diffTxt}</b></span>
+                <div class="cmp-bar-wrap"><div class="cmp-bar-fill ${s.winner === 'b' ? 'win-b' : ''}" style="width:${pctB}%"></div></div>
+                <span style="text-align:right" class="${s.winner === 'b' ? 'cmp-win' : ''}">${s.bVal ?? '—'}</span>
+              </div>`;
+          })
+          .join('')
+      : '<div class="ev" style="text-align:center">IVs individuais serão exibidos assim que sincronizados pela ponte.</div>';
+
+    box.innerHTML = `
+      <div class="cmp-banner ${bannerCls}">${escapeHtml(cmp.summary)}</div>
+      <div class="cmp-table">
+        ${rowHtml(
+          'Rank',
+          'resumo geral',
+          `<span class="rank-badge ${escapeHtml(rA.tierClass)}">${escapeHtml(rA.rank)}</span>`,
+          `<span class="rank-badge ${escapeHtml(rB.tierClass)}">${escapeHtml(rB.rank)}</span>`,
+          cmp.metrics.nota.winner !== 'tie' ? cmp.metrics.nota.winner : cmp.metrics.score.winner
+        )}
+        ${rowHtml('Nota (N)', 'principal', fmtNum(rA.nota, 2), fmtNum(rB.nota, 2), cmp.metrics.nota.winner)}
+        ${rowHtml('Potência', 'mais raro', rA.potencia != null ? `P${rA.potencia}` : '—', rB.potencia != null ? `P${rB.potencia}` : '—', cmp.metrics.potencia.winner)}
+        ${rowHtml('Qualidade', 'mult. base', fmtNum(rA.qualidade, 2), fmtNum(rB.qualidade, 2), cmp.metrics.qualidade.winner)}
+        ${rowHtml(
+          'IV Total',
+          'genes 0–186',
+          rA.ivTotal != null ? `${rA.ivTotal} (${rA.ivPct}%)` : '—',
+          rB.ivTotal != null ? `${rB.ivTotal} (${rB.ivPct}%)` : '—',
+          cmp.metrics.ivTotal.winner
+        )}
+        ${rowHtml('Nível', 'atual', `Nv ${pkA.level}`, `Nv ${pkB.level}`, cmp.metrics.level.winner)}
+      </div>
+      <div style="display:flex;flex-direction:column;gap:5px;margin-top:2px">
+        ${ivBarsHtml}
+      </div>
+      <div class="grid2" style="margin-top:4px;font-size:10px;color:#94a3b8">
+        <div><b style="color:#86efac">A:</b> ${escapeHtml(diagA.headline)}</div>
+        <div style="text-align:right"><b style="color:#d8b4fe">B:</b> ${escapeHtml(diagB.headline)}</div>
+      </div>
+    `;
   }
 
   function setToggleVisual(sel, on) {
@@ -4868,12 +6203,27 @@ function createHudController(ctx) {
         recBtn.classList.add('warn');
         if (qState.stage === 'waiting_combat') {
           const secTxt = qState.combatLeftMs > 0 ? ` (${(qState.combatLeftMs / 1000).toFixed(1)}s)` : '...';
-          const actionLbl = qState.mode === 'switch_hunt' ? 'trocar rota' : 'sair de combate';
+          const actionLbl =
+            qState.mode === 'switch_hunt'
+              ? 'trocar rota'
+              : qState.mode === 'team_ops_and_return'
+              ? 'trocar equipe'
+              : 'sair de combate';
           recBtn.textContent = `⏳ Na fila: ${actionLbl}${secTxt} · Cancelar`;
         } else if (qState.stage === 'going_center') {
-          recBtn.textContent = '🏥 Indo ao Centro... (Cancelar)';
+          recBtn.textContent =
+            qState.mode === 'team_ops_and_return'
+              ? '🏥 Indo ao Centro trocar equipe... (Cancelar)'
+              : '🏥 Indo ao Centro... (Cancelar)';
+        } else if (qState.stage === 'swapping_team') {
+          recBtn.textContent = '⬆️ Trocando Pokémon do Box na Equipe...';
         } else {
-          recBtn.textContent = qState.mode === 'switch_hunt' ? '🚀 Entrando na rota...' : '✨ Curando e voltando à hunt...';
+          recBtn.textContent =
+            qState.mode === 'switch_hunt'
+              ? '🚀 Entrando na rota...'
+              : qState.mode === 'team_ops_and_return'
+              ? '🚀 Voltando à hunt com equipe nova...'
+              : '✨ Curando e voltando à hunt...';
         }
       } else {
         recBtn.classList.remove('warn');
@@ -4964,7 +6314,38 @@ function createHudController(ctx) {
 
     // Aba 2
     setToggleVisual('#tog-target-mode', config.capture.targetModeEnabled);
-    setVal('#inp-target-species', config.capture.targetSpecies);
+    const targetSel = q('#sel-target-species');
+    if (targetSel && shadow.activeElement !== targetSel) {
+      const curTarget = String(config.capture.targetSpecies || '').trim();
+      const tSig = `${trainerLv}|${huntsList.length}|${(state.bridge.huntsLiberadas || []).length}|${curTarget}`;
+      if (tSig !== lastTargetSpeciesSig) {
+        lastTargetSpeciesSig = tSig;
+        const speciesOpts = listCatchableTargetSpecies(huntsList, {
+          trainerLevel: trainerLv,
+          unlockedSlugs: state.bridge.huntsLiberadas,
+        });
+        if (speciesOpts.length === 0) {
+          targetSel.innerHTML = curTarget
+            ? `<option value="${escapeHtml(curTarget)}" selected>${escapeHtml(curTarget)}</option>`
+            : '<option value="">Dê F5 (1x) para carregar Pokémon</option>';
+        } else {
+          const hasCur = curTarget && speciesOpts.some((s) => s.name.toLowerCase() === curTarget.toLowerCase());
+          const extraCurOpt =
+            curTarget && !hasCur
+              ? `<option value="${escapeHtml(curTarget)}" selected>${escapeHtml(curTarget)} (atual)</option>`
+              : '';
+          targetSel.innerHTML =
+            '<option value="">— Escolha um Pokémon —</option>' +
+            extraCurOpt +
+            speciesOpts
+              .map((s) => {
+                const selected = curTarget && s.name.toLowerCase() === curTarget.toLowerCase() ? ' selected' : '';
+                return `<option value="${escapeHtml(s.name)}"${selected}>${escapeHtml(s.name)} — ${escapeHtml(s.bestHuntName)} (Nv ${s.bestHuntLevel})</option>`;
+              })
+              .join('');
+        }
+      }
+    }
     setVal('#inp-target-goal', config.capture.targetGoalCount);
     setVal('#sel-target-min-rank', config.capture.targetMinRank || 'any');
     q('#lbl-target-prog').textContent = `${config.capture.targetCapturedCount} / ${config.capture.targetGoalCount}`;
@@ -4974,6 +6355,50 @@ function createHudController(ctx) {
     setToggleVisual('#tog-shiny-guard', config.capture.shinyGuard);
     setVal('#sel-ball-pref', config.capture.ballPref);
     q('#lbl-catches').textContent = `${state.stats.captures} captura(s)`;
+    const capHistBox = q('#cap-hist-box');
+    if (capHistBox) {
+      const hist = state.captureHistory || [];
+      if (hist.length === 0) {
+        capHistBox.innerHTML = '<div class="ev">Nenhuma captura registrada nesta sessão ainda.</div>';
+      } else {
+        capHistBox.innerHTML = hist
+          .slice(0, 20)
+          .map((item) => {
+            const diag = item.pokemon ? diagnosePokemon(item.pokemon) : null;
+            const r = diag?.rated || null;
+            const rankBadge = r && r.rank !== '?'
+              ? `<span class="rank-badge ${escapeHtml(r.tierClass)}">${escapeHtml(r.rank)}</span>`
+              : '';
+            const tagBadge = diag
+              ? `<span class="cap-tag ${escapeHtml(diag.tagClass)}">${escapeHtml(diag.tagText)}</span>`
+              : '';
+            const statsParts = [];
+            if (r?.nota != null) statsParts.push(`Nota ${r.nota.toFixed(2).replace('.', ',')}`);
+            if (r?.potencia != null) statsParts.push(`P${r.potencia}`);
+            if (r?.qualidade != null) statsParts.push(`Q ${r.qualidade.toFixed(2).replace('.', ',')}`);
+            if (r?.ivPct != null) statsParts.push(`IV ${r.ivPct}%`);
+            const cmpBtn =
+              item.pokemon?.id != null
+                ? `<button class="btn sm" data-cmp-cap-id="${escapeHtml(item.pokemon.id)}" title="Comparar com seu Pokémon ativo">⚖️</button>`
+                : '';
+            return `
+              <div class="cap-item">
+                <div class="cap-left">
+                  <div class="cap-top">
+                    <span style="color:#64748b;font-size:10px">[${escapeHtml(item.time)}]</span>
+                    <b>${item.shiny ? '✨ ' : ''}${escapeHtml(item.species)}</b>
+                    <span style="color:#94a3b8">Nv ${item.level}</span>
+                    ${rankBadge}
+                    ${tagBadge}
+                  </div>
+                  <div class="cap-sub">${escapeHtml(statsParts.join(' · ') || 'Capturado')}${diag?.headline ? ` — ${escapeHtml(diag.headline)}` : ''}</div>
+                </div>
+                ${cmpBtn}
+              </div>`;
+          })
+          .join('');
+      }
+    }
 
     // Aba 3: Equipe com Rank de IV / Nota / Comparação com Box
     const team = dom.getTeamPokemons();
@@ -5014,7 +6439,12 @@ function createHudController(ctx) {
             ? `<div class="team-meta">${escapeHtml(metaParts.join(' · '))}</div>`
             : '<div class="team-meta">Dê F5 (1x) para ler IVs e calcular Rank</div>';
 
-          const verdictLine = rated?.score != null ? `<div class="team-verdict">${escapeHtml(rated.verdict)}</div>` : '';
+          const diag = detail ? diagnosePokemon(detail) : null;
+          const verdictLine = diag?.headline
+            ? `<div class="team-verdict">${escapeHtml(diag.headline)}</div>`
+            : rated?.score != null
+            ? `<div class="team-verdict">${escapeHtml(rated.verdict)}</div>`
+            : '';
           const boxLine = boxTip ? `<div class="team-box-tip">${escapeHtml(boxTip.text)}</div>` : '';
 
           return `
@@ -5035,12 +6465,48 @@ function createHudController(ctx) {
     setVal('#inp-team-cap', config.team.targetLevelCap);
     setVal('#inp-rescue-hp', config.team.rescueHpPct);
     setToggleVisual('#tog-auto-evolve', config.team.autoEvolve);
+    setToggleVisual('#tog-auto-box-up', config.team.autoUpgradeFromBox);
     setToggleVisual('#tog-auto-dup', config.team.autoStoreDuplicates);
     setVal('#sel-dup-criterion', config.team.duplicateCriterion || 'rank');
     setVal('#sel-dup-scope', config.team.duplicateScope || 'team');
     setToggleVisual('#tog-dup-shiny', config.team.duplicateProtectShiny !== false);
     const dupCount = getPendingDuplicateCount(ctx);
-    q('#lbl-dup-count').textContent = dupCount === 1 ? '1 repetido' : `${dupCount} repetidos`;
+    const upCount = getPendingBoxUpgradeCount(ctx);
+    const dupSummary = [];
+    if (upCount > 0) dupSummary.push(`${upCount} ⬆️ Box`);
+    dupSummary.push(dupCount === 1 ? '1 repetido' : `${dupCount} repetidos`);
+    q('#lbl-dup-count').textContent = dupSummary.join(' · ');
+
+    // Dropdowns do Comparador de Pokémons (A vs B)
+    const selCmpA = q('#sel-cmp-a');
+    const selCmpB = q('#sel-cmp-b');
+    if (selCmpA && selCmpB && shadow.activeElement !== selCmpA && shadow.activeElement !== selCmpB) {
+      const metaKeys = Object.keys(state.bridge?.pokemonMeta || {});
+      const cSig = `${metaKeys.length}|${compareIdA}|${compareIdB}|${state.bridge?.activeId ?? ''}`;
+      if (cSig !== lastCompareSig) {
+        lastCompareSig = cSig;
+        const allList = buildAllCompareList();
+        if (allList.length === 0) {
+          selCmpA.innerHTML = '<option value="">Dê F5 (1x) p/ carregar</option>';
+          selCmpB.innerHTML = '<option value="">Dê F5 (1x) p/ carregar</option>';
+        } else {
+          const buildOpts = (selectedId) =>
+            '<option value="">— Selecione —</option>' +
+            allList
+              .map((p) => {
+                const tag = p.slot != null ? 'Time' : p.naColecao ? 'Col' : 'Box';
+                const shiny = p.shiny ? '✨' : '';
+                const rk = p._rated?.rank && p._rated.rank !== '?' ? ` · ${p._rated.rank}` : '';
+                const sel = String(p.id) === String(selectedId) ? ' selected' : '';
+                return `<option value="${escapeHtml(p.id)}"${sel}>[${tag}] ${shiny}${escapeHtml(p.nome)} Nv ${p.level}${rk}</option>`;
+              })
+              .join('');
+          selCmpA.innerHTML = buildOpts(compareIdA);
+          selCmpB.innerHTML = buildOpts(compareIdB);
+        }
+        renderCompareResult();
+      }
+    }
 
     // Aba 4
     setToggleVisual('#tog-daily-pass', config.extras.autoDailyPass);
@@ -5144,11 +6610,14 @@ function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.documen
     lastTeamSwapAt: 0,
     nextEvolveCheckAt: 0,
     lastDuplicateRunAt: 0,
+    lastBoxUpgradeAt: 0,
+    failedBoxUpgradeUntil: new Map(),
     duplicateRunBusy: false,
     lastPreyCheckAt: 0,
     visitedTopCatch: [],
     queueIndex: 0,
     events: [],
+    captureHistory: [],
     timers: [],
     bridge: {
       socketReady: false,
@@ -5166,6 +6635,8 @@ function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.documen
       teamDetails: [],
       collectionDetails: [],
       boxBestBySpecies: {},
+      boxSameSpeciesCandidates: [],
+      pokemonMeta: {},
       combatLeftMs: 0,
       queue: null,
     },
@@ -5178,6 +6649,7 @@ function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.documen
       teamSwaps: 0,
       evolutions: 0,
       duplicatesStored: 0,
+      boxUpgrades: 0,
     },
   };
 
@@ -5289,20 +6761,38 @@ function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.documen
     if (data.boxBestBySpecies && typeof data.boxBestBySpecies === 'object') {
       state.bridge.boxBestBySpecies = data.boxBestBySpecies;
     }
+    if (Array.isArray(data.boxSameSpeciesCandidates)) {
+      state.bridge.boxSameSpeciesCandidates = data.boxSameSpeciesCandidates;
+    }
+    if (data.pokemonMeta && typeof data.pokemonMeta === 'object') {
+      state.bridge.pokemonMeta = data.pokemonMeta;
+    }
     if (data.combatLeftMs != null) state.bridge.combatLeftMs = Number(data.combatLeftMs) || 0;
     if ('queue' in data) state.bridge.queue = data.queue || null;
 
     if (state.bridge.queue?.active) {
       if (state.bridge.queue.stage === 'waiting_combat') {
         const s = state.bridge.queue.combatLeftMs > 0 ? ` (${(state.bridge.queue.combatLeftMs / 1000).toFixed(1)}s)` : '';
-        const dest = state.bridge.queue.mode === 'switch_hunt' ? 'trocar de rota' : 'ir ao Centro';
+        const dest =
+          state.bridge.queue.mode === 'switch_hunt'
+            ? 'trocar de rota'
+            : state.bridge.queue.mode === 'team_ops_and_return'
+            ? 'trocar equipe no Centro'
+            : 'ir ao Centro';
         state.lastNote = `⏳ Na fila: aguardando sair de combate${s} p/ ${dest}...`;
       } else if (state.bridge.queue.stage === 'going_center') {
-        state.lastNote = '🏥 Fora de combate! Indo ao Centro Pokémon...';
+        state.lastNote =
+          state.bridge.queue.mode === 'team_ops_and_return'
+            ? '🏥 Fora de combate! Indo ao Centro atualizar equipe...'
+            : '🏥 Fora de combate! Indo ao Centro Pokémon...';
+      } else if (state.bridge.queue.stage === 'swapping_team') {
+        state.lastNote = '⬆️ Trocando Pokémon do Box na Equipe...';
       } else if (state.bridge.queue.stage === 'healing' || state.bridge.queue.stage === 'returning') {
         state.lastNote =
           state.bridge.queue.mode === 'switch_hunt'
             ? '🚀 Entrando na rota selecionada...'
+            : state.bridge.queue.mode === 'team_ops_and_return'
+            ? '🚀 Equipe atualizada! Voltando para a hunt...'
             : '✨ Curando equipe no Centro e retornando à hunt...';
       }
       hud?.render();
@@ -5377,6 +6867,20 @@ function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.documen
       state.centerDetectedAt = null;
       ctx.pushEvent('ok', '🏥 Chegou ao Centro Pokémon e curou a equipe!');
       ctx.setNote('Parado no Centro Pokémon com HP cheio.');
+    } else if (data.kind === 'teamOpsDone') {
+      state.centerDetectedAt = null;
+      state.lastBoxUpgradeAt = Date.now();
+      const suffix = data.slug ? ' e de volta à hunt!' : ' no Centro Pokémon!';
+      ctx.pushEvent('ok', `✅ ${data.label || 'Equipe atualizada'}${suffix}`);
+      ctx.setNote(`✅ Equipe atualizada${suffix}`);
+    } else if (data.kind === 'teamOpsWarn') {
+      state.lastBoxUpgradeAt = Date.now();
+      if (data.boxId) {
+        // Coloca este Pokémon do Box em pausa de 5 minutos para impedir loop Centro <-> Hunt!
+        state.failedBoxUpgradeUntil.set(String(data.boxId), Date.now() + 5 * 60 * 1000);
+      }
+      ctx.pushEvent('warn', `⚠️ Troca pausada (5 min): ${data.reason || 'remoção cancelada por segurança.'}`);
+      ctx.setNote(`⚠️ ${data.reason || 'Troca pausada por segurança.'}`);
     } else if (data.kind === 'healedNeedDomReturn') {
       void tickCenterRecovery(ctx, { immediate: true });
     } else if (data.kind === 'queueCancelled') {
@@ -5406,10 +6910,20 @@ function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.documen
     } else if (data.kind === 'capturado' && data.species) {
       state.lastBridgeCaptureAt = Date.now();
       state.stats.captures++;
+      const time = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      state.captureHistory.unshift({
+        time,
+        species: data.species,
+        level: data.level || data.pokemon?.level || 1,
+        shiny: Boolean(data.shiny || data.pokemon?.shiny),
+        pokemon: data.pokemon || null,
+      });
+      if (state.captureHistory.length > 30) state.captureHistory.length = 30;
       if (data.shiny) {
         ctx.pushEvent('shiny', `✨ SHINY CAPTURADO: ${data.species} (Nv ${data.level})!`);
       }
       void handleTargetCaptured(ctx, data.species, data.pokemon || null);
+      hud?.render();
     }
   };
 
@@ -5461,12 +6975,13 @@ function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.documen
     }, 1800)
   );
 
-  // Loop médio (5s): rotação de equipe, evolução e guardar repetidos
+  // Loop médio (5s): rotação de equipe, evolução, promoção do Box e guardar repetidos
   state.timers.push(
     setInterval(() => {
       if (!state.alive) return;
       tickTeamRotation(ctx);
       void tickAutoEvolve(ctx);
+      void runBoxUpgrades(ctx, { force: false });
       void runDuplicateStorage(ctx, { force: false });
     }, 5000)
   );

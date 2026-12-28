@@ -2,9 +2,19 @@ import { HUD_HOST_ID, TYPE_LABELS_PT } from '../core/constants.js';
 import { formatCompactPt, escapeHtml } from '../core/utils.js';
 import { HUD_CSS } from './hud-styles.js';
 import { computeLiveMetrics, goQuickBestXpHunt, benchmarkBestXpHunt, goToRecommendedSlug } from '../modules/xp-grind.js';
-import { rankHuntsForPokemon, getSpeciesCatalogSize } from '../modules/hunt-advisor.js';
-import { ratePokemonStats, compareWithBoxBest } from '../modules/pokemon-rater.js';
-import { getPendingDuplicateCount, runDuplicateStorage } from '../modules/duplicate-keeper.js';
+import {
+  rankHuntsForPokemon,
+  getSpeciesCatalogSize,
+  listCatchableTargetSpecies,
+  findHuntForTargetSpecies,
+} from '../modules/hunt-advisor.js';
+import { ratePokemonStats, compareWithBoxBest, compareTwoPokemons, diagnosePokemon } from '../modules/pokemon-rater.js';
+import {
+  getPendingDuplicateCount,
+  runDuplicateStorage,
+  getPendingBoxUpgradeCount,
+  runBoxUpgrades,
+} from '../modules/duplicate-keeper.js';
 import { applyEcoMode, tickDailyPass, tickFreePrey, hopTopCatchRoute, goNextManualQueueHunt } from '../modules/extras-qol.js';
 import { tickCenterRecovery } from '../modules/center-recovery.js';
 
@@ -17,6 +27,10 @@ export function createHudController(ctx) {
   let shadow = null;
   let panelEl = null;
   let lastManualHuntSig = '';
+  let lastTargetSpeciesSig = '';
+  let lastCompareSig = '';
+  let compareIdA = '';
+  let compareIdB = '';
   const refs = {};
 
   const toggleBool = (obj, key) => {
@@ -33,6 +47,7 @@ export function createHudController(ctx) {
           <div class="brand">
             <span class="dot" id="pih-dot"></span>
             <span>PokeIdle Companion</span>
+            <span class="brand-ver">v1.14</span>
           </div>
           <div class="head-btns">
             <button class="icon-btn" id="btn-pause" title="Pausar / Retomar">${config.paused ? '▶' : '⏸'}</button>
@@ -41,24 +56,28 @@ export function createHudController(ctx) {
         </div>
 
         <div class="summary-bar">
-          <div class="sum-item wide">
-            <span class="sum-lbl">Pokémon</span>
-            <span class="sum-val" id="sum-poke">—</span>
+          <div class="sum-hero">
+            <div class="sum-item wide">
+              <span class="sum-lbl">Pokémon</span>
+              <span class="sum-val" id="sum-poke">—</span>
+            </div>
+            <div class="hp-mini"><div class="hp-mini-fill" id="sum-hp-bar" style="width:100%"></div></div>
           </div>
-          <div class="hp-mini"><div class="hp-mini-fill" id="sum-hp-bar" style="width:100%"></div></div>
-          <div class="sum-item wide">
-            <span class="sum-lbl">Local</span>
-            <span class="sum-val" id="sum-loc">—</span>
+          <div class="sum-metrics">
+            <div class="metric-chip">
+              <span class="sum-lbl">Local</span>
+              <span class="sum-val" id="sum-loc">—</span>
+            </div>
+            <div class="metric-chip">
+              <span class="sum-lbl">XP/h</span>
+              <span class="sum-val" id="sum-xph">—</span>
+            </div>
+            <div class="metric-chip">
+              <span class="sum-lbl">Abates/m</span>
+              <span class="sum-val" id="sum-kpm">—</span>
+            </div>
           </div>
-          <div class="sum-item">
-            <span class="sum-lbl">XP/h</span>
-            <span class="sum-val" id="sum-xph">—</span>
-          </div>
-          <div class="sum-item">
-            <span class="sum-lbl">Abates/m</span>
-            <span class="sum-val" id="sum-kpm">—</span>
-          </div>
-          <div class="sum-item wide" id="sum-target-row" style="display:none">
+          <div class="sum-item wide target-banner" id="sum-target-row" style="display:none">
             <span class="sum-lbl">🎯 Alvo</span>
             <span class="sum-val target-tag" id="sum-target">—</span>
           </div>
@@ -68,6 +87,8 @@ export function createHudController(ctx) {
           <button class="tab" data-tab="grind">⚔️ Grind</button>
           <button class="tab" data-tab="capture">🎯 Captura</button>
           <button class="tab" data-tab="team">🐾 Equipe</button>
+          <button class="tab" data-tab="box">📦 Box</button>
+          <button class="tab" data-tab="compare">⚖️ Comparar</button>
           <button class="tab" data-tab="extras">⚙️ Extras</button>
         </div>
 
@@ -165,10 +186,13 @@ export function createHudController(ctx) {
                 <span class="state"></span>
               </div>
               <div class="field">
-                <label>Nome do(s) Pokémon (ex: Abra, Pikachu)</label>
+                <label>Pokémon Alvo (rotas liberadas)</label>
                 <div class="row">
-                  <input type="text" id="inp-target-species" placeholder="Digite a espécie..." />
-                  <button class="btn sm" id="btn-use-current-hunt" title="Preencher com o Pokémon da hunt atual">Atual</button>
+                  <select id="sel-target-species" style="flex:1">
+                    <option value="">Carregando Pokémon...</option>
+                  </select>
+                  <button class="btn sm primary" id="btn-go-target-hunt" title="Ir para a rota onde este Pokémon aparece">🗺️ Ir</button>
+                  <button class="btn sm" id="btn-use-current-hunt" title="Selecionar o Pokémon da hunt atual">Atual</button>
                 </div>
               </div>
               <div class="grid2">
@@ -226,6 +250,16 @@ export function createHudController(ctx) {
                 </select>
               </div>
             </div>
+
+            <div class="card">
+              <div class="card-title">
+                <span>📜 Histórico de Capturas</span>
+                <button class="btn sm" id="btn-clear-caps">Limpar</button>
+              </div>
+              <div class="cap-hist" id="cap-hist-box">
+                <div class="ev">Nenhuma captura registrada nesta sessão ainda.</div>
+              </div>
+            </div>
           </div>
 
           <!-- ABA 3: EQUIPE -->
@@ -268,19 +302,26 @@ export function createHudController(ctx) {
                 <span class="state"></span>
               </div>
             </div>
+          </div>
 
+          <!-- ABA 4: BOX & REPETIDOS -->
+          <div class="pane" data-pane="box">
             <div class="card">
               <div class="card-title">
-                <span>📦 Guardar Repetidos Mais Fracos</span>
+                <span>📦 Repetidos & Melhor do Box</span>
                 <span id="lbl-dup-count">0 repetidos</span>
               </div>
+              <div class="tog" id="tog-auto-box-up">
+                <span>⬆️ Trazer mais forte do Box p/ Equipe</span>
+                <span class="state"></span>
+              </div>
               <div class="tog" id="tog-auto-dup">
-                <span>Guardar repetidos automaticamente</span>
+                <span>📦 Guardar repetidos automaticamente</span>
                 <span class="state"></span>
               </div>
               <div class="grid2">
                 <div class="field">
-                  <label>Manter o melhor por:</label>
+                  <label>Critério (mais forte por):</label>
                   <select id="sel-dup-criterion">
                     <option value="rank">Melhor Rank / Nota</option>
                     <option value="iv">Maior IV (%)</option>
@@ -289,7 +330,7 @@ export function createHudController(ctx) {
                   </select>
                 </div>
                 <div class="field">
-                  <label>Onde limpar:</label>
+                  <label>Onde limpar repetidos:</label>
                   <select id="sel-dup-scope">
                     <option value="team">Só da Equipe</option>
                     <option value="both">Equipe + Coleção</option>
@@ -298,10 +339,68 @@ export function createHudController(ctx) {
                 </div>
               </div>
               <div class="tog" id="tog-dup-shiny">
-                <span>✨ Nunca guardar Shinies</span>
+                <span>✨ Nunca trocar/guardar Shinies</span>
                 <span class="state"></span>
               </div>
-              <button class="btn sm primary" id="btn-run-dup">📦 Guardar Repetidos Agora</button>
+              <div class="grid2">
+                <button class="btn sm primary" id="btn-run-box-up">⬆️ Promover do Box</button>
+                <button class="btn sm" id="btn-run-dup">📦 Guardar Repetidos</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- ABA 5: COMPARAR POKÉMONS -->
+          <div class="pane" data-pane="compare">
+            <div class="card">
+              <div class="card-title">
+                <span>⚖️ Comparar Pokémons (IVs & Stats)</span>
+                <button class="btn sm" id="btn-cmp-best" title="Comparar Pokémon ativo com o melhor da mesma espécie no Box">⚡ Ativo vs Box</button>
+              </div>
+              <div class="grid2">
+                <div class="field">
+                  <label>Pokémon A</label>
+                  <select id="sel-cmp-a">
+                    <option value="">Escolha A...</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label>Pokémon B</label>
+                  <select id="sel-cmp-b">
+                    <option value="">Escolha B...</option>
+                  </select>
+                </div>
+              </div>
+              <div class="cmp-box" id="cmp-result-box">
+                <div class="ev">Selecione dois Pokémon acima para comparar IVs, Nota, Potência e Qualidade lado a lado.</div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-title">
+                <span>📖 Como julgar se um Pokémon é bom?</span>
+                <span>Guia Rápido</span>
+              </div>
+              <div class="guide-grid">
+                <div class="guide-item">
+                  <b>⭐ Nota (N) & Rank (S+..D)</b>
+                  <span>É o <b>resumo oficial</b> do jogo — já pesa tudo junto. Na dúvida, compare sempre pela Nota/Rank primeiro!</span>
+                </div>
+                <div class="guide-item">
+                  <b>⚡ Potência (P1 a P5)</b>
+                  <span>É o atributo <b>mais raro</b>. P3 já é ótimo; P4 e P5 dão um salto enorme de poder e valem muito guardar.</span>
+                </div>
+                <div class="guide-item">
+                  <b>💎 Qualidade (Q)</b>
+                  <span>Multiplicador geral dos status (1,00 é comum · 1,30+ é bom · 1,50+ é excelente).</span>
+                </div>
+                <div class="guide-item">
+                  <b>🧬 IVs (0 a 186 / %)</b>
+                  <span>Soma dos 6 genes (0–31 cada). Acima de 75% é muito bom — mas veja <b>onde</b> estão os pontos!</span>
+                </div>
+              </div>
+              <div class="guide-tip">
+                💡 <b>Qual IV importa mais?</b> Atacante físico (ex: Machop, Growlithe) valoriza <b>Atk + Spe</b>; especial (ex: Abra, Gastly) valoriza <b>SpA + Spe</b>; tanque (ex: Snorlax, Chansey) valoriza <b>HP + Def/SpD</b>.
+              </div>
             </div>
           </div>
 
@@ -496,10 +595,42 @@ export function createHudController(ctx) {
       ctx.saveConfig();
       render();
     });
-    q('#inp-target-species').addEventListener('input', (e) => {
-      config.capture.targetSpecies = e.target.value;
-      ctx.saveConfig();
-      renderSummaryOnly();
+    q('#sel-target-species').addEventListener('change', (e) => {
+      const val = e.target.value || '';
+      if (config.capture.targetSpecies !== val) {
+        config.capture.targetSpecies = val;
+        config.capture.targetCapturedCount = 0;
+        ctx.saveConfig();
+        render();
+      }
+    });
+    q('#btn-go-target-hunt').addEventListener('click', () => {
+      const sel = q('#sel-target-species');
+      const species = sel?.value || config.capture.targetSpecies || '';
+      if (!species) {
+        ctx.setNote('Escolha um Pokémon alvo no menu primeiro.');
+        return;
+      }
+      const poke = dom.getActivePokemon();
+      const trainerLv = dom.getTrainerInfo()?.level ?? poke?.level ?? 1;
+      const found = findHuntForTargetSpecies(species, state.bridge?.hunts || [], {
+        trainerLevel: trainerLv,
+        unlockedSlugs: state.bridge?.huntsLiberadas || [],
+      });
+      if (!found) {
+        ctx.setNote(`Nenhuma rota liberada encontrada para ${species}.`);
+        return;
+      }
+      if (!config.capture.targetModeEnabled) {
+        config.capture.targetModeEnabled = true;
+        ctx.saveConfig();
+      }
+      void goToRecommendedSlug(
+        ctx,
+        found.bestSlug,
+        `${found.name} → ${found.bestHuntName} (Nv ${found.bestHuntLevel})`
+      );
+      render();
     });
     q('#btn-use-current-hunt').addEventListener('click', () => {
       const hunt = dom.getCurrentHunt();
@@ -507,6 +638,7 @@ export function createHudController(ctx) {
         config.capture.targetSpecies = hunt.targetName;
         config.capture.targetCapturedCount = 0;
         config.capture.targetModeEnabled = true;
+        lastTargetSpeciesSig = '';
         ctx.saveConfig();
         ctx.setNote(`Alvo definido: ${hunt.targetName}`);
         render();
@@ -541,6 +673,27 @@ export function createHudController(ctx) {
       config.capture.ballPref = e.target.value;
       ctx.saveConfig();
     });
+    q('#btn-clear-caps').addEventListener('click', () => {
+      state.captureHistory = [];
+      render();
+    });
+    q('#cap-hist-box').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-cmp-cap-id]');
+      if (!btn) return;
+      const capId = btn.dataset.cmpCapId;
+      const bridgeTeam = state.bridge?.teamDetails || [];
+      const activeId = state.bridge?.activeId;
+      const activePk =
+        bridgeTeam.find((p) => activeId != null && String(p.id) === String(activeId)) ||
+        bridgeTeam[0] ||
+        null;
+      compareIdA = activePk ? String(activePk.id) : '';
+      compareIdB = String(capId);
+      config.hud.tab = 'compare';
+      lastCompareSig = '';
+      ctx.saveConfig();
+      render();
+    });
 
     // ABA 3: Equipe
     q('#team-list-box').addEventListener('click', (e) => {
@@ -569,6 +722,7 @@ export function createHudController(ctx) {
       ctx.saveConfig();
     });
     q('#tog-auto-evolve').addEventListener('click', () => toggleBool(config.team, 'autoEvolve'));
+    q('#tog-auto-box-up').addEventListener('click', () => toggleBool(config.team, 'autoUpgradeFromBox'));
     q('#tog-auto-dup').addEventListener('click', () => toggleBool(config.team, 'autoStoreDuplicates'));
     q('#sel-dup-criterion').addEventListener('change', (e) => {
       config.team.duplicateCriterion = e.target.value || 'rank';
@@ -581,7 +735,49 @@ export function createHudController(ctx) {
       render();
     });
     q('#tog-dup-shiny').addEventListener('click', () => toggleBool(config.team, 'duplicateProtectShiny'));
+    q('#btn-run-box-up').addEventListener('click', () => void runBoxUpgrades(ctx, { force: true }));
     q('#btn-run-dup').addEventListener('click', () => void runDuplicateStorage(ctx, { force: true }));
+    q('#sel-cmp-a').addEventListener('change', (e) => {
+      compareIdA = e.target.value || '';
+      renderCompareResult();
+    });
+    q('#sel-cmp-b').addEventListener('change', (e) => {
+      compareIdB = e.target.value || '';
+      renderCompareResult();
+    });
+    q('#btn-cmp-best').addEventListener('click', () => {
+      const bridgeTeam = state.bridge?.teamDetails || [];
+      const activeId = state.bridge?.activeId;
+      const activePk =
+        bridgeTeam.find((p) => activeId != null && String(p.id) === String(activeId)) ||
+        bridgeTeam[0] ||
+        null;
+      if (!activePk) {
+        ctx.setNote('Dê F5 (1x) para carregar seus Pokémon no comparador.');
+        return;
+      }
+      compareIdA = String(activePk.id);
+      const boxBest =
+        activePk.speciesId != null
+          ? state.bridge?.boxBestBySpecies?.[String(activePk.speciesId)]
+          : null;
+      if (boxBest && String(boxBest.id) !== compareIdA) {
+        compareIdB = String(boxBest.id);
+      } else {
+        // Senão compara com o 2º Pokémon do time ou outro da mesma espécie
+        const allList = buildAllCompareList();
+        const sameSp = allList.find(
+          (p) =>
+            String(p.id) !== compareIdA &&
+            activePk.speciesId != null &&
+            String(p.speciesId) === String(activePk.speciesId)
+        );
+        const fallback = allList.find((p) => String(p.id) !== compareIdA);
+        compareIdB = sameSp ? String(sameSp.id) : fallback ? String(fallback.id) : '';
+      }
+      lastCompareSig = '';
+      render();
+    });
 
     // ABA 4: Extras
     q('#tog-daily-pass').addEventListener('click', () => toggleBool(config.extras, 'autoDailyPass'));
@@ -616,6 +812,129 @@ export function createHudController(ctx) {
       state.events = [];
       render();
     });
+  }
+
+  function buildAllCompareList() {
+    const meta = state.bridge?.pokemonMeta || {};
+    const list = [];
+    for (const [id, arr] of Object.entries(meta)) {
+      if (!Array.isArray(arr)) continue;
+      const ivsArr = Array.isArray(arr[9]) ? arr[9] : null;
+      const pk = {
+        id,
+        iv: arr[0],
+        potencia: arr[1],
+        qualidade: arr[2],
+        nota: arr[3],
+        shiny: Boolean(arr[4]),
+        nome: arr[5] || `#${id}`,
+        level: arr[6] || 1,
+        slot: arr[7] != null ? arr[7] : null,
+        speciesId: arr[8] ?? null,
+        ivs: ivsArr
+          ? { hp: ivsArr[0], atk: ivsArr[1], def: ivsArr[2], spAtk: ivsArr[3], spDef: ivsArr[4], speed: ivsArr[5] }
+          : null,
+        naColecao: Boolean(arr[10]),
+      };
+      const rated = ratePokemonStats(pk);
+      list.push({ ...pk, _rated: rated });
+    }
+    // Ordena: Equipe primeiro, depois Coleção, depois Box; dentro de cada grupo por nome e Nota desc
+    const locOrder = (p) => (p.slot != null ? 0 : p.naColecao ? 1 : 2);
+    return list.sort(
+      (a, b) =>
+        locOrder(a) - locOrder(b) ||
+        a.nome.localeCompare(b.nome, 'pt-BR') ||
+        (b._rated?.score ?? 0) - (a._rated?.score ?? 0)
+    );
+  }
+
+  function renderCompareResult() {
+    if (!shadow) return;
+    const box = shadow.querySelector('#cmp-result-box');
+    if (!box) return;
+    const allList = buildAllCompareList();
+    const pkA = allList.find((p) => String(p.id) === String(compareIdA));
+    const pkB = allList.find((p) => String(p.id) === String(compareIdB));
+
+    if (!pkA || !pkB) {
+      box.innerHTML =
+        '<div class="ev">Selecione dois Pokémon acima (ou clique em <b>⚡ Ativo vs Box</b>) para comparar IVs e stats lado a lado.</div>';
+      return;
+    }
+
+    const cmp = compareTwoPokemons(pkA, pkB);
+    if (!cmp) return;
+
+    const bannerCls =
+      cmp.overallWinner === 'a' ? 'win-a' : cmp.overallWinner === 'b' ? 'win-b' : '';
+
+    const fmtNum = (n, dec = 0) =>
+      n == null ? '—' : dec > 0 ? Number(n).toFixed(dec).replace('.', ',') : String(n);
+
+    const rowHtml = (label, sub, valA, valB, winner) => `
+      <div class="cmp-row">
+        <span class="cmp-val-a ${winner === 'a' ? 'cmp-win' : winner === 'b' ? 'cmp-lose' : ''}">${valA}</span>
+        <span class="cmp-lbl">${label}${sub ? `<span class="cmp-sub">${sub}</span>` : ''}</span>
+        <span class="cmp-val-b ${winner === 'b' ? 'cmp-win' : winner === 'a' ? 'cmp-lose' : ''}">${valB}</span>
+      </div>`;
+
+    const rA = cmp.a.rated;
+    const rB = cmp.b.rated;
+    const diagA = diagnosePokemon(pkA);
+    const diagB = diagnosePokemon(pkB);
+    const hasIvs = cmp.ivs.some((s) => s.aVal != null && s.bVal != null);
+
+    const ivBarsHtml = hasIvs
+      ? cmp.ivs
+          .map((s) => {
+            const pctA = Math.min(100, Math.round(((s.aVal || 0) / 31) * 100));
+            const pctB = Math.min(100, Math.round(((s.bVal || 0) / 31) * 100));
+            const diffTxt =
+              s.diff == null || s.diff === 0 ? '=' : s.diff > 0 ? `+${s.diff}` : String(s.diff);
+            const diffColor = s.diff > 0 ? '#4ade80' : s.diff < 0 ? '#c084fc' : '#64748b';
+            return `
+              <div class="cmp-iv-row">
+                <span class="${s.winner === 'a' ? 'cmp-win' : ''}">${s.aVal ?? '—'}</span>
+                <div class="cmp-bar-wrap left"><div class="cmp-bar-fill ${s.winner === 'a' ? 'win' : ''}" style="width:${pctA}%"></div></div>
+                <span class="cmp-lbl" style="text-align:center;font-size:10px;color:#94a3b8">${s.label}<br><b style="color:${diffColor};font-size:9.5px">${diffTxt}</b></span>
+                <div class="cmp-bar-wrap"><div class="cmp-bar-fill ${s.winner === 'b' ? 'win-b' : ''}" style="width:${pctB}%"></div></div>
+                <span style="text-align:right" class="${s.winner === 'b' ? 'cmp-win' : ''}">${s.bVal ?? '—'}</span>
+              </div>`;
+          })
+          .join('')
+      : '<div class="ev" style="text-align:center">IVs individuais serão exibidos assim que sincronizados pela ponte.</div>';
+
+    box.innerHTML = `
+      <div class="cmp-banner ${bannerCls}">${escapeHtml(cmp.summary)}</div>
+      <div class="cmp-table">
+        ${rowHtml(
+          'Rank',
+          'resumo geral',
+          `<span class="rank-badge ${escapeHtml(rA.tierClass)}">${escapeHtml(rA.rank)}</span>`,
+          `<span class="rank-badge ${escapeHtml(rB.tierClass)}">${escapeHtml(rB.rank)}</span>`,
+          cmp.metrics.nota.winner !== 'tie' ? cmp.metrics.nota.winner : cmp.metrics.score.winner
+        )}
+        ${rowHtml('Nota (N)', 'principal', fmtNum(rA.nota, 2), fmtNum(rB.nota, 2), cmp.metrics.nota.winner)}
+        ${rowHtml('Potência', 'mais raro', rA.potencia != null ? `P${rA.potencia}` : '—', rB.potencia != null ? `P${rB.potencia}` : '—', cmp.metrics.potencia.winner)}
+        ${rowHtml('Qualidade', 'mult. base', fmtNum(rA.qualidade, 2), fmtNum(rB.qualidade, 2), cmp.metrics.qualidade.winner)}
+        ${rowHtml(
+          'IV Total',
+          'genes 0–186',
+          rA.ivTotal != null ? `${rA.ivTotal} (${rA.ivPct}%)` : '—',
+          rB.ivTotal != null ? `${rB.ivTotal} (${rB.ivPct}%)` : '—',
+          cmp.metrics.ivTotal.winner
+        )}
+        ${rowHtml('Nível', 'atual', `Nv ${pkA.level}`, `Nv ${pkB.level}`, cmp.metrics.level.winner)}
+      </div>
+      <div style="display:flex;flex-direction:column;gap:5px;margin-top:2px">
+        ${ivBarsHtml}
+      </div>
+      <div class="grid2" style="margin-top:4px;font-size:10px;color:#94a3b8">
+        <div><b style="color:#86efac">A:</b> ${escapeHtml(diagA.headline)}</div>
+        <div style="text-align:right"><b style="color:#d8b4fe">B:</b> ${escapeHtml(diagB.headline)}</div>
+      </div>
+    `;
   }
 
   function setToggleVisual(sel, on) {
@@ -723,12 +1042,27 @@ export function createHudController(ctx) {
         recBtn.classList.add('warn');
         if (qState.stage === 'waiting_combat') {
           const secTxt = qState.combatLeftMs > 0 ? ` (${(qState.combatLeftMs / 1000).toFixed(1)}s)` : '...';
-          const actionLbl = qState.mode === 'switch_hunt' ? 'trocar rota' : 'sair de combate';
+          const actionLbl =
+            qState.mode === 'switch_hunt'
+              ? 'trocar rota'
+              : qState.mode === 'team_ops_and_return'
+              ? 'trocar equipe'
+              : 'sair de combate';
           recBtn.textContent = `⏳ Na fila: ${actionLbl}${secTxt} · Cancelar`;
         } else if (qState.stage === 'going_center') {
-          recBtn.textContent = '🏥 Indo ao Centro... (Cancelar)';
+          recBtn.textContent =
+            qState.mode === 'team_ops_and_return'
+              ? '🏥 Indo ao Centro trocar equipe... (Cancelar)'
+              : '🏥 Indo ao Centro... (Cancelar)';
+        } else if (qState.stage === 'swapping_team') {
+          recBtn.textContent = '⬆️ Trocando Pokémon do Box na Equipe...';
         } else {
-          recBtn.textContent = qState.mode === 'switch_hunt' ? '🚀 Entrando na rota...' : '✨ Curando e voltando à hunt...';
+          recBtn.textContent =
+            qState.mode === 'switch_hunt'
+              ? '🚀 Entrando na rota...'
+              : qState.mode === 'team_ops_and_return'
+              ? '🚀 Voltando à hunt com equipe nova...'
+              : '✨ Curando e voltando à hunt...';
         }
       } else {
         recBtn.classList.remove('warn');
@@ -819,7 +1153,38 @@ export function createHudController(ctx) {
 
     // Aba 2
     setToggleVisual('#tog-target-mode', config.capture.targetModeEnabled);
-    setVal('#inp-target-species', config.capture.targetSpecies);
+    const targetSel = q('#sel-target-species');
+    if (targetSel && shadow.activeElement !== targetSel) {
+      const curTarget = String(config.capture.targetSpecies || '').trim();
+      const tSig = `${trainerLv}|${huntsList.length}|${(state.bridge.huntsLiberadas || []).length}|${curTarget}`;
+      if (tSig !== lastTargetSpeciesSig) {
+        lastTargetSpeciesSig = tSig;
+        const speciesOpts = listCatchableTargetSpecies(huntsList, {
+          trainerLevel: trainerLv,
+          unlockedSlugs: state.bridge.huntsLiberadas,
+        });
+        if (speciesOpts.length === 0) {
+          targetSel.innerHTML = curTarget
+            ? `<option value="${escapeHtml(curTarget)}" selected>${escapeHtml(curTarget)}</option>`
+            : '<option value="">Dê F5 (1x) para carregar Pokémon</option>';
+        } else {
+          const hasCur = curTarget && speciesOpts.some((s) => s.name.toLowerCase() === curTarget.toLowerCase());
+          const extraCurOpt =
+            curTarget && !hasCur
+              ? `<option value="${escapeHtml(curTarget)}" selected>${escapeHtml(curTarget)} (atual)</option>`
+              : '';
+          targetSel.innerHTML =
+            '<option value="">— Escolha um Pokémon —</option>' +
+            extraCurOpt +
+            speciesOpts
+              .map((s) => {
+                const selected = curTarget && s.name.toLowerCase() === curTarget.toLowerCase() ? ' selected' : '';
+                return `<option value="${escapeHtml(s.name)}"${selected}>${escapeHtml(s.name)} — ${escapeHtml(s.bestHuntName)} (Nv ${s.bestHuntLevel})</option>`;
+              })
+              .join('');
+        }
+      }
+    }
     setVal('#inp-target-goal', config.capture.targetGoalCount);
     setVal('#sel-target-min-rank', config.capture.targetMinRank || 'any');
     q('#lbl-target-prog').textContent = `${config.capture.targetCapturedCount} / ${config.capture.targetGoalCount}`;
@@ -829,6 +1194,50 @@ export function createHudController(ctx) {
     setToggleVisual('#tog-shiny-guard', config.capture.shinyGuard);
     setVal('#sel-ball-pref', config.capture.ballPref);
     q('#lbl-catches').textContent = `${state.stats.captures} captura(s)`;
+    const capHistBox = q('#cap-hist-box');
+    if (capHistBox) {
+      const hist = state.captureHistory || [];
+      if (hist.length === 0) {
+        capHistBox.innerHTML = '<div class="ev">Nenhuma captura registrada nesta sessão ainda.</div>';
+      } else {
+        capHistBox.innerHTML = hist
+          .slice(0, 20)
+          .map((item) => {
+            const diag = item.pokemon ? diagnosePokemon(item.pokemon) : null;
+            const r = diag?.rated || null;
+            const rankBadge = r && r.rank !== '?'
+              ? `<span class="rank-badge ${escapeHtml(r.tierClass)}">${escapeHtml(r.rank)}</span>`
+              : '';
+            const tagBadge = diag
+              ? `<span class="cap-tag ${escapeHtml(diag.tagClass)}">${escapeHtml(diag.tagText)}</span>`
+              : '';
+            const statsParts = [];
+            if (r?.nota != null) statsParts.push(`Nota ${r.nota.toFixed(2).replace('.', ',')}`);
+            if (r?.potencia != null) statsParts.push(`P${r.potencia}`);
+            if (r?.qualidade != null) statsParts.push(`Q ${r.qualidade.toFixed(2).replace('.', ',')}`);
+            if (r?.ivPct != null) statsParts.push(`IV ${r.ivPct}%`);
+            const cmpBtn =
+              item.pokemon?.id != null
+                ? `<button class="btn sm" data-cmp-cap-id="${escapeHtml(item.pokemon.id)}" title="Comparar com seu Pokémon ativo">⚖️</button>`
+                : '';
+            return `
+              <div class="cap-item">
+                <div class="cap-left">
+                  <div class="cap-top">
+                    <span style="color:#64748b;font-size:10px">[${escapeHtml(item.time)}]</span>
+                    <b>${item.shiny ? '✨ ' : ''}${escapeHtml(item.species)}</b>
+                    <span style="color:#94a3b8">Nv ${item.level}</span>
+                    ${rankBadge}
+                    ${tagBadge}
+                  </div>
+                  <div class="cap-sub">${escapeHtml(statsParts.join(' · ') || 'Capturado')}${diag?.headline ? ` — ${escapeHtml(diag.headline)}` : ''}</div>
+                </div>
+                ${cmpBtn}
+              </div>`;
+          })
+          .join('');
+      }
+    }
 
     // Aba 3: Equipe com Rank de IV / Nota / Comparação com Box
     const team = dom.getTeamPokemons();
@@ -869,7 +1278,12 @@ export function createHudController(ctx) {
             ? `<div class="team-meta">${escapeHtml(metaParts.join(' · '))}</div>`
             : '<div class="team-meta">Dê F5 (1x) para ler IVs e calcular Rank</div>';
 
-          const verdictLine = rated?.score != null ? `<div class="team-verdict">${escapeHtml(rated.verdict)}</div>` : '';
+          const diag = detail ? diagnosePokemon(detail) : null;
+          const verdictLine = diag?.headline
+            ? `<div class="team-verdict">${escapeHtml(diag.headline)}</div>`
+            : rated?.score != null
+            ? `<div class="team-verdict">${escapeHtml(rated.verdict)}</div>`
+            : '';
           const boxLine = boxTip ? `<div class="team-box-tip">${escapeHtml(boxTip.text)}</div>` : '';
 
           return `
@@ -890,12 +1304,48 @@ export function createHudController(ctx) {
     setVal('#inp-team-cap', config.team.targetLevelCap);
     setVal('#inp-rescue-hp', config.team.rescueHpPct);
     setToggleVisual('#tog-auto-evolve', config.team.autoEvolve);
+    setToggleVisual('#tog-auto-box-up', config.team.autoUpgradeFromBox);
     setToggleVisual('#tog-auto-dup', config.team.autoStoreDuplicates);
     setVal('#sel-dup-criterion', config.team.duplicateCriterion || 'rank');
     setVal('#sel-dup-scope', config.team.duplicateScope || 'team');
     setToggleVisual('#tog-dup-shiny', config.team.duplicateProtectShiny !== false);
     const dupCount = getPendingDuplicateCount(ctx);
-    q('#lbl-dup-count').textContent = dupCount === 1 ? '1 repetido' : `${dupCount} repetidos`;
+    const upCount = getPendingBoxUpgradeCount(ctx);
+    const dupSummary = [];
+    if (upCount > 0) dupSummary.push(`${upCount} ⬆️ Box`);
+    dupSummary.push(dupCount === 1 ? '1 repetido' : `${dupCount} repetidos`);
+    q('#lbl-dup-count').textContent = dupSummary.join(' · ');
+
+    // Dropdowns do Comparador de Pokémons (A vs B)
+    const selCmpA = q('#sel-cmp-a');
+    const selCmpB = q('#sel-cmp-b');
+    if (selCmpA && selCmpB && shadow.activeElement !== selCmpA && shadow.activeElement !== selCmpB) {
+      const metaKeys = Object.keys(state.bridge?.pokemonMeta || {});
+      const cSig = `${metaKeys.length}|${compareIdA}|${compareIdB}|${state.bridge?.activeId ?? ''}`;
+      if (cSig !== lastCompareSig) {
+        lastCompareSig = cSig;
+        const allList = buildAllCompareList();
+        if (allList.length === 0) {
+          selCmpA.innerHTML = '<option value="">Dê F5 (1x) p/ carregar</option>';
+          selCmpB.innerHTML = '<option value="">Dê F5 (1x) p/ carregar</option>';
+        } else {
+          const buildOpts = (selectedId) =>
+            '<option value="">— Selecione —</option>' +
+            allList
+              .map((p) => {
+                const tag = p.slot != null ? 'Time' : p.naColecao ? 'Col' : 'Box';
+                const shiny = p.shiny ? '✨' : '';
+                const rk = p._rated?.rank && p._rated.rank !== '?' ? ` · ${p._rated.rank}` : '';
+                const sel = String(p.id) === String(selectedId) ? ' selected' : '';
+                return `<option value="${escapeHtml(p.id)}"${sel}>[${tag}] ${shiny}${escapeHtml(p.nome)} Nv ${p.level}${rk}</option>`;
+              })
+              .join('');
+          selCmpA.innerHTML = buildOpts(compareIdA);
+          selCmpB.innerHTML = buildOpts(compareIdB);
+        }
+        renderCompareResult();
+      }
+    }
 
     // Aba 4
     setToggleVisual('#tog-daily-pass', config.extras.autoDailyPass);

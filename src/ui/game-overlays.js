@@ -1,5 +1,5 @@
 import { SEL } from '../core/constants.js';
-import { ratePokemonStats, compareWithBoxBest } from '../modules/pokemon-rater.js';
+import { ratePokemonStats, compareWithBoxBest, diagnosePokemon } from '../modules/pokemon-rater.js';
 import { evaluateHuntForPokemon } from '../modules/hunt-advisor.js';
 
 const INLINE_STYLE_ID = 'pih-inline-badges-style';
@@ -36,6 +36,16 @@ const INLINE_CSS = `
   .${BADGE_CLASS}.mult-good { background: rgba(34, 197, 94, 0.24); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.6); }
   .${BADGE_CLASS}.mult-ok { background: rgba(148, 163, 184, 0.2); color: #e2e8f0; border: 1px solid rgba(148, 163, 184, 0.45); }
   .${BADGE_CLASS}.mult-bad { background: rgba(239, 68, 68, 0.26); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.65); }
+  .${BADGE_CLASS}.pih-box-corner {
+    position: absolute;
+    top: 3px;
+    right: 3px;
+    margin-left: 0;
+    z-index: 4;
+    pointer-events: auto;
+    backdrop-filter: blur(2px);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+  }
 `;
 
 function ensureInlineStyles(doc) {
@@ -57,7 +67,7 @@ function disconnectOverlayObservers() {
   overlayObservers.clear();
 }
 
-function ensureObserverOn(key, node, onChange) {
+function ensureObserverOn(key, node, onChange, opts = { childList: true, subtree: true }) {
   if (typeof MutationObserver !== 'function') return;
   const existing = overlayObservers.get(key);
   if (existing?.node === node) return;
@@ -74,7 +84,7 @@ function ensureObserverOn(key, node, onChange) {
     if (isMutating) return;
     onChange();
   });
-  observer.observe(node, { childList: true, subtree: true });
+  observer.observe(node, opts);
   overlayObservers.set(key, { node, observer });
 }
 
@@ -85,25 +95,29 @@ export function clearGameOverlays(doc) {
   try {
     doc.querySelectorAll(`.${BADGE_CLASS}`).forEach((el) => el.remove());
     doc.getElementById(INLINE_STYLE_ID)?.remove();
+    // 4) Selos de Rank dentro de modais abertos (Box / Depósito / Coleção / Mochila)
+    syncBoxModalBadges(ctx, doc, reSync);
   } finally {
     isMutating = false;
   }
 }
 
-function buildTooltip(rated, boxTip) {
+function buildTooltip(rated, boxTip, pk = null) {
   const lines = [];
   if (rated) {
-    const parts = [`Rank ${rated.rank}`];
-    if (rated.ivTotal != null) parts.push(`IV ${rated.ivTotal}/186 (${rated.ivPct}%)`);
-    if (rated.potencia != null) parts.push(`P${rated.potencia}`);
-    if (rated.qualidade != null) parts.push(`Q ${rated.qualidade.toFixed(2).replace('.', ',')}`);
-    if (rated.nota != null) parts.push(`Nota ${rated.nota.toFixed(2).replace('.', ',')}`);
-    lines.push(parts.join(' · '));
+    lines.push(`Rank ${rated.rank}${rated.nota != null ? ` · Nota oficial: ${rated.nota.toFixed(2).replace('.', ',')} (resumo geral)` : ''}`);
+    const details = [];
+    if (rated.potencia != null) details.push(`Potência: P${rated.potencia} (mais raro)`);
+    if (rated.qualidade != null) details.push(`Qualidade: ${rated.qualidade.toFixed(2).replace('.', ',')} (mult. base)`);
+    if (rated.ivTotal != null) details.push(`IVs: ${rated.ivTotal}/186 (${rated.ivPct}%)`);
+    if (details.length) lines.push(details.join(' · '));
     if (rated.breakdown) {
       const b = rated.breakdown;
-      lines.push(`HP ${b.hp} · Atk ${b.atk} · Def ${b.def} · SpA ${b.spAtk} · SpD ${b.spDef} · Spe ${b.speed}`);
+      lines.push(`Genes: HP ${b.hp} · Atk ${b.atk} · Def ${b.def} · SpA ${b.spAtk} · SpD ${b.spDef} · Spe ${b.speed}`);
     }
-    if (rated.verdict) lines.push(rated.verdict);
+    const diag = pk ? diagnosePokemon(pk) : null;
+    if (diag?.headline) lines.push(`Resumo: ${diag.headline}`);
+    else if (rated.verdict) lines.push(rated.verdict);
   }
   if (boxTip?.text) lines.push(boxTip.text);
   return lines.join('\n');
@@ -130,9 +144,110 @@ function removeBadge(hostEl, slotKey) {
   hostEl.querySelector(`.${BADGE_CLASS}[data-pih-slot="${slotKey}"]`)?.remove();
 }
 
+function extractElementPokemonId(el) {
+  if (!el || typeof el.getAttribute !== 'function') return '';
+  return (
+    el.getAttribute('data-id') ||
+    el.getAttribute('data-pokemon-id') ||
+    el.getAttribute('data-poke-id') ||
+    el.getAttribute('data-pk-id') ||
+    el.getAttribute('data-pid') ||
+    ''
+  );
+}
+
+function getPokeFromMeta(pokemonMeta, id) {
+  const entry = pokemonMeta?.[String(id)];
+  if (!Array.isArray(entry)) return null;
+  return {
+    id,
+    iv: entry[0],
+    potencia: entry[1],
+    qualidade: entry[2],
+    nota: entry[3],
+    shiny: Boolean(entry[4]),
+  };
+}
+
+/**
+ * Injeta selos de Rank (S+..D) em todos os cards/linhas de Pokémon visíveis dentro de modais
+ * (Box, Depósito, Coleção, Mochila, Mercado, etc.) usando os dados reais da ponte.
+ */
+function syncBoxModalBadges(ctx, doc, reSync) {
+  const { state, dom } = ctx;
+  const pokemonMeta = state.bridge?.pokemonMeta;
+  if (!pokemonMeta || typeof pokemonMeta !== 'object') return;
+
+  const modalRoots = dom
+    .$$('.modal-caixa, .modal, #bolsa-corpo, #modal-corpo, [role="dialog"]')
+    .filter((el) => dom.isVisible(el));
+
+  if (modalRoots.length === 0) return;
+
+  // Observa o modal principal aberto para atualizar instantaneamente ao trocar de aba/página/filtro na Box
+  ensureObserverOn('box-modal', modalRoots[0], reSync, { childList: true, subtree: true });
+
+  const idSelector = '[data-id], [data-pokemon-id], [data-poke-id], [data-pk-id], [data-pid]';
+  const seenElements = new Set();
+
+  for (const root of modalRoots) {
+    const candidates = dom.$$(idSelector, root);
+    for (const el of candidates) {
+      if (seenElements.has(el)) continue;
+      seenElements.add(el);
+      if (el.closest?.(`#${SEL.teamList.replace('#', '')}`)) continue;
+
+      const rawId = extractElementPokemonId(el);
+      if (!rawId) continue;
+      const pk = getPokeFromMeta(pokemonMeta, rawId);
+      if (!pk) continue;
+
+      // Evita duplicar selo em botões filhos que repetem o mesmo data-id do card pai
+      let parent = el.parentElement;
+      let hasSameIdAncestor = false;
+      while (parent && parent !== root) {
+        if (extractElementPokemonId(parent) === rawId) {
+          hasSameIdAncestor = true;
+          break;
+        }
+        parent = parent.parentElement;
+      }
+      if (hasSameIdAncestor) continue;
+
+      const rated = ratePokemonStats(pk);
+      if (!rated || rated.score == null) continue;
+
+      const nameHost =
+        dom.$('.pl-nome, .pk-nome, .poke-nome, .dp-nome, .col-nome, .card-nome, .nome', el) || null;
+      const tooltip = buildTooltip(rated, null);
+
+      if (nameHost) {
+        upsertBadge(doc, nameHost, 'box-rank', {
+          text: rated.rank,
+          cls: rated.tierClass,
+          title: tooltip,
+        });
+      } else {
+        // Card/tile compacto sem elemento de nome dedicado: posiciona selo no canto superior direito
+        try {
+          const pos = dom.win?.getComputedStyle?.(el)?.position;
+          if (!pos || pos === 'static') el.style.position = 'relative';
+        } catch {
+          // ignore
+        }
+        upsertBadge(doc, el, 'box-rank', {
+          text: rated.rank,
+          cls: `${rated.tierClass} pih-box-corner`,
+          title: tooltip,
+        });
+      }
+    }
+  }
+}
+
 /**
  * Injeta e mantém estáveis (via MutationObserver síncrono antes do repaint) os selos de Rank (S+..D)
- * na barra da equipe (#time), no Pokémon ativo (#ativo-card) e o multiplicador ao lado de #hud-hunt.
+ * na barra da equipe (#time), no Pokémon ativo (#ativo-card), na Box/Coleção/Depósito e o multiplicador em #hud-hunt.
  */
 export function syncGameOverlays(ctx) {
   const { config, state, dom } = ctx;
@@ -159,6 +274,7 @@ export function syncGameOverlays(ctx) {
     ensureObserverOn('time', timeContainer, reSync);
     ensureObserverOn('ativo', activeCard, reSync);
     if (hudHuntEl) ensureObserverOn('hunt', hudHuntEl, reSync);
+    if (doc.body) ensureObserverOn('body-modals', doc.body, reSync, { childList: true, subtree: false });
 
     const bridgeTeam = state.bridge?.teamDetails || [];
     const boxBestMap = state.bridge?.boxBestBySpecies || {};
@@ -263,6 +379,8 @@ export function syncGameOverlays(ctx) {
         removeBadge(parent, 'hunt-mult');
       }
     }
+    // 4) Selos de Rank dentro de modais abertos (Box / Depósito / Coleção / Mochila)
+    syncBoxModalBadges(ctx, doc, reSync);
   } finally {
     isMutating = false;
   }

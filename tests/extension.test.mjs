@@ -25,9 +25,15 @@ import {
 } from '../src/modules/target-capture.js';
 import { chooseNextTeamPokemon, evaluateEvolutionDialogRows } from '../src/modules/team-trainer.js';
 import { computeLiveMetrics, scoreHuntMetrics, createSessionRecord } from '../src/modules/xp-grind.js';
-import { rankHuntsForPokemon, calcMatchupAmp } from '../src/modules/hunt-advisor.js';
-import { ratePokemonStats, compareWithBoxBest, meetsMinRank } from '../src/modules/pokemon-rater.js';
-import { planDuplicateStorage } from '../src/modules/duplicate-keeper.js';
+import {
+  rankHuntsForPokemon,
+  calcMatchupAmp,
+  listCatchableTargetSpecies,
+  findHuntForTargetSpecies,
+} from '../src/modules/hunt-advisor.js';
+import { ratePokemonStats, compareWithBoxBest, meetsMinRank, compareTwoPokemons, diagnosePokemon } from '../src/modules/pokemon-rater.js';
+import { planDuplicateStorage, planBoxUpgradesForTeam } from '../src/modules/duplicate-keeper.js';
+import { syncGameOverlays } from '../src/ui/game-overlays.js';
 import { createDomHelpers } from '../src/dom/readers.js';
 
 test('utils: parseNumber, parseLevel e extração de espécie de caídos', () => {
@@ -269,7 +275,7 @@ test('Treino de Equipe & Telemetria & Bundles dist/*', () => {
   assert.ok(selectRecoveryCandidate([{ regionName: 'Rota 1', areaLevel: 3, title: 'Pidgey', labelText: 'Nv 3', signature: 'r1' }], { pokeLevel: 5 }));
 
   const manifest = JSON.parse(fs.readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
-  assert.equal(manifest.version, '1.8.0');
+  assert.equal(manifest.version, '1.14.0');
 
   for (const rel of ['dist/page-bridge.js', 'dist/content-early.js', 'dist/content.js', 'dist/pokeidle-companion.user.js']) {
     const code = fs.readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8');
@@ -674,4 +680,435 @@ test('Guardar Repetidos Mais Fracos: respeita critério (Rank, IV, Nível, Potê
   assert.equal(byColIv.actions[0].kind, 'collection_to_depot');
   assert.equal(byColIv.actions[0].pokemon.id, 102);
   assert.equal(byColIv.actions[0].keptBest.id, 101);
+});
+
+test('Dropdown de Pokémon Alvo: lista apenas espécies de rotas liberadas e encontra a melhor rota para ir', () => {
+  const hunts = [
+    {
+      slug: 'rota-24',
+      nome: 'Rota 24',
+      area: 'kanto',
+      nivel: 12,
+      especies: [
+        { pokeId: 63, nome: 'Abra', pontos: 3 },
+        { pokeId: 43, nome: 'Oddish', pontos: 2 },
+      ],
+    },
+    {
+      slug: 'rota-25',
+      nome: 'Rota 25',
+      area: 'kanto',
+      nivel: 15,
+      especies: [{ pokeId: 63, nome: 'Abra', pontos: 6 }],
+    },
+    {
+      slug: 'caverna-cerulean',
+      nome: 'Caverna Cerulean',
+      area: 'kanto',
+      nivel: 60,
+      especies: [{ pokeId: 150, nome: 'Mewtwo', pontos: 1 }],
+    },
+  ];
+
+  // Treinador Nv 20: Caverna Cerulean (Nv 60) não deve aparecer; Abra deve apontar para Rota 25 (maior peso de spawn)
+  const species = listCatchableTargetSpecies(hunts, { trainerLevel: 20 });
+  assert.deepEqual(
+    species.map((s) => s.name),
+    ['Abra', 'Oddish']
+  );
+
+  const abraHunt = findHuntForTargetSpecies('Abra', hunts, { trainerLevel: 20 });
+  assert.ok(abraHunt);
+  assert.equal(abraHunt.bestSlug, 'rota-25');
+  assert.equal(abraHunt.bestHuntLevel, 15);
+
+  const locked = findHuntForTargetSpecies('Mewtwo', hunts, { trainerLevel: 20 });
+  assert.equal(locked, null);
+});
+
+test('Promover Mais Forte do Box p/ Equipe: troca mesma espécie mais forte, protege Shinies e funciona até com 1 Pokémon no time', () => {
+  // Cenário 1: Time com 1 Bulbasaur (Rank C) e no Box existe Bulbasaur (Rank S)
+  const singleTeam = [
+    { id: 10, speciesId: 1, nome: 'Bulbasaur', level: 20, slot: 0, hp: 60, maxHp: 60, iv: 65, potencia: 1, nota: 1.2, shiny: false },
+  ];
+  const box = [
+    { id: 20, speciesId: 1, nome: 'Bulbasaur', level: 10, slot: null, hp: 35, maxHp: 35, iv: 168, potencia: 3, nota: 2.55, shiny: false },
+    { id: 21, speciesId: 25, nome: 'Pikachu', level: 30, slot: null, hp: 80, maxHp: 80, iv: 175, potencia: 4, nota: 2.9, shiny: false },
+  ];
+
+  // Critério 'rank': promove Bulbasaur id 20 (mesma espécie!) usando slot livre 1; NÃO troca por Pikachu (espécie diferente)
+  const upRank = planBoxUpgradesForTeam({
+    teamDetails: singleTeam,
+    boxCandidates: box,
+    activeId: 10,
+    options: { criterion: 'rank', protectShiny: true },
+  });
+  assert.equal(upRank.totalUpgrades, 1);
+  assert.equal(upRank.upgrades[0].teamPokemon.id, 10);
+  assert.equal(upRank.upgrades[0].boxPokemon.id, 20);
+  assert.equal(upRank.upgrades[0].freeSlot, 1, 'Deve usar slot livre para nunca esvaziar time de 1 Pokémon');
+  assert.equal(upRank.upgrades[0].wasActive, true);
+
+  // Critério 'level': Bulbasaur da equipe (Nv 20) já é mais forte que o do Box (Nv 10) -> não promove
+  const upLevel = planBoxUpgradesForTeam({
+    teamDetails: singleTeam,
+    boxCandidates: box,
+    activeId: 10,
+    options: { criterion: 'level', protectShiny: true },
+  });
+  assert.equal(upLevel.totalUpgrades, 0);
+
+  // Empate de nota (diferença <= 0.02) NÃO deve disparar troca infinita
+  const equalBox = [
+    { id: 22, speciesId: 1, nome: 'Bulbasaur', level: 12, slot: null, hp: 40, maxHp: 40, iv: 68, potencia: 1, nota: 1.21, shiny: false },
+  ];
+  const upEqual = planBoxUpgradesForTeam({
+    teamDetails: singleTeam,
+    boxCandidates: equalBox,
+    activeId: 10,
+    options: { criterion: 'rank', protectShiny: true },
+  });
+  assert.equal(upEqual.totalUpgrades, 0, 'Pokémon com mesma nota (diferença <= 0.02) não deve causar troca');
+
+  // Circuit-breaker: ID em skipBoxIds não deve ser tentado novamente no modo automático
+  const upSkipped = planBoxUpgradesForTeam({
+    teamDetails: singleTeam,
+    boxCandidates: box,
+    activeId: 10,
+    options: { criterion: 'rank', protectShiny: true, skipBoxIds: new Set(['20']) },
+  });
+  assert.equal(upSkipped.totalUpgrades, 0, 'ID em pausa (skipBoxIds) não deve disparar loop');
+
+  // Proteção de Shiny: se o da equipe for Shiny, NÃO substitui por um normal mais forte
+  const shinyTeam = [{ ...singleTeam[0], shiny: true }];
+  const upShiny = planBoxUpgradesForTeam({
+    teamDetails: shinyTeam,
+    boxCandidates: box,
+    activeId: 10,
+    options: { criterion: 'rank', protectShiny: true },
+  });
+  assert.equal(upShiny.totalUpgrades, 0);
+});
+
+test('Fila teamOps.queue: sai de combate, vai ao Centro, cura, troca Pokémon do Box na Equipe e volta para a hunt', async () => {
+  const bridgeCode = fs.readFileSync(new URL('../src/bridge/page-bridge.js', import.meta.url), 'utf8');
+  const emittedEvents = [];
+  const docListeners = {};
+
+  class FakeWebSocket {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      this.listeners = {};
+      this.sent = [];
+    }
+    addEventListener(type, fn) {
+      (this.listeners[type] ||= []).push(fn);
+    }
+    send(data) {
+      this.sent.push(JSON.parse(data));
+    }
+    receiveServerFrame(obj) {
+      for (const fn of this.listeners.message || []) {
+        fn({ data: JSON.stringify(obj) });
+      }
+    }
+  }
+
+  const sandbox = {
+    window: null,
+    location: { href: 'https://pokeidle.io/app', host: 'pokeidle.io', hostname: 'pokeidle.io' },
+    URL,
+    setInterval,
+    clearInterval,
+    Date,
+    CustomEvent: class {
+      constructor(type, init) {
+        this.type = type;
+        this.detail = init?.detail;
+      }
+    },
+    WebSocket: FakeWebSocket,
+    document: {
+      documentElement: { dataset: {} },
+      addEventListener(type, fn) {
+        (docListeners[type] ||= []).push(fn);
+      },
+      dispatchEvent(ev) {
+        if (ev.type === '__pih_battle_ev') emittedEvents.push(JSON.parse(ev.detail));
+        for (const fn of docListeners[ev.type] || []) fn(ev);
+      },
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.window.top = sandbox.window;
+  vm.runInNewContext(bridgeCode, sandbox);
+
+  const ws = new sandbox.WebSocket('wss://pokeidle.io/ws');
+  const now0 = Date.now();
+  ws.receiveServerFrame({
+    t: 'welcome',
+    hunts: [{ slug: 'rota-2', nome: 'Rota 2', area: 'kanto', nivel: 5 }],
+    estado: {
+      servidorAgora: now0,
+      centroLivreEm: now0 + 120,
+      level: 15,
+      noCentro: false,
+      huntSlug: 'rota-2',
+      activeId: 10,
+      pokemons: [
+        { id: 10, speciesId: 1, nome: 'Bulbasaur', level: 10, slot: 0, hp: 40, maxHp: 40 },
+        { id: 20, speciesId: 1, nome: 'Bulbasaur', level: 8, slot: null, hp: 35, maxHp: 35 },
+      ],
+    },
+  });
+
+  // Dispara fila de promoção do Box estando em hunt + combate
+  sandbox.document.dispatchEvent(
+    new sandbox.CustomEvent('__pih_cmd', {
+      detail: JSON.stringify({
+        cmd: 'teamOps.queue',
+        returnSlug: 'rota-2',
+        label: 'Promover Bulbasaur',
+        ops: [
+          { t: 'team.move', pokemonId: 20, slot: 1 },
+          { t: 'team.active', pokemonId: 20 },
+          { t: 'team.move', pokemonId: 10, slot: null },
+        ],
+      }),
+    })
+  );
+
+  // Aguarda trava de combate acabar e enviar centro.ir
+  await new Promise((r) => setTimeout(r, 260));
+  assert.ok(ws.sent.some((f) => f.t === 'centro.ir'), 'Deve enviar centro.ir após sair de combate');
+
+  // Servidor confirma chegada no Centro Pokémon
+  ws.receiveServerFrame({ t: 'estado', estado: { noCentro: true, centroLivreEm: 0 } });
+
+  // Aguarda cura + envio dos 3 frames de troca + hunt.select
+  await new Promise((r) => setTimeout(r, 2250));
+  const types = ws.sent.map((f) => f.t);
+  assert.ok(types.includes('centro.curar'), 'Deve curar no Centro');
+  assert.ok(ws.sent.some((f) => f.t === 'team.move' && f.pokemonId === 20 && f.slot === 1), 'Deve mover exemplar do Box para slot 1');
+  assert.ok(ws.sent.some((f) => f.t === 'team.active' && f.pokemonId === 20), 'Deve ativar o exemplar promovido');
+  assert.ok(ws.sent.some((f) => f.t === 'team.move' && f.pokemonId === 10 && f.slot === null), 'Deve guardar o antigo no Depósito');
+  assert.ok(ws.sent.some((f) => f.t === 'hunt.select' && f.slug === 'rota-2'), 'Deve voltar automaticamente para a rota-2');
+
+  // Servidor confirma retorno para a hunt
+  ws.receiveServerFrame({ t: 'estado', estado: { noCentro: false, huntSlug: 'rota-2' } });
+  assert.ok(emittedEvents.some((e) => e.kind === 'teamOpsDone'), 'Deve emitir teamOpsDone ao retornar à hunt');
+});
+
+test('Selos de Rank na Box/Depósito: injeta badge de Rank em cards com data-id dentro do modal aberto sem duplicar em filhos', () => {
+  const createdBadges = [];
+  const makeNode = (attrs = {}, parent = null) => {
+    const children = [];
+    const node = {
+      dataset: {},
+      style: {},
+      parentElement: parent,
+      children,
+      className: '',
+      textContent: '',
+      title: '',
+      isConnected: true,
+      offsetParent: {},
+      getAttribute: (k) => attrs[k] ?? null,
+      closest: () => null,
+      querySelector: (sel) => {
+        if (sel.includes('data-pih-slot')) {
+          return children.find((c) => c.dataset?.pihSlot) || null;
+        }
+        return null;
+      },
+      appendChild: (c) => {
+        c.parentElement = node;
+        children.push(c);
+        return c;
+      },
+      remove: () => {},
+    };
+    return node;
+  };
+
+  const modal = makeNode({ class: 'modal-caixa' });
+  const cardS = makeNode({ 'data-id': '501' }, modal);
+  const childBtnSameId = makeNode({ 'data-id': '501' }, cardS);
+  const cardD = makeNode({ 'data-id': '502' }, modal);
+  modal.querySelectorAll = (sel) => (sel.includes('[data-id]') ? [cardS, childBtnSameId, cardD] : []);
+
+  const fakeDoc = {
+    head: makeNode(),
+    body: null,
+    getElementById: () => null,
+    createElement: (tag) => {
+      const el = makeNode();
+      el.tagName = tag.toUpperCase();
+      if (tag === 'span') createdBadges.push(el);
+      return el;
+    },
+    querySelector: () => null,
+    querySelectorAll: (sel) => {
+      if (sel.includes('.modal-caixa')) return [modal];
+      if (sel.includes('[data-id]')) return [cardS, childBtnSameId, cardD];
+      return [];
+    },
+  };
+  const fakeWin = {
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', position: 'static' }),
+  };
+
+  const dom = createDomHelpers(fakeDoc, fakeWin);
+  syncGameOverlays({
+    config: { extras: { showInlineBadges: true }, grind: { focusMode: 'xp' } },
+    state: {
+      bridge: {
+        teamDetails: [],
+        boxBestBySpecies: {},
+        pokemonMeta: {
+          501: [165, 3, 1.5, 2.55, 0], // Rank S
+          502: [40, 1, 1.0, 0.85, 0],  // Rank D
+        },
+      },
+    },
+    dom,
+  });
+
+  assert.equal(createdBadges.length, 2, 'Deve criar exatamente 2 selos (sem duplicar no botão filho com mesmo data-id)');
+  assert.equal(createdBadges[0].textContent, 'S+');
+  assert.equal(createdBadges[1].textContent, 'D');
+  assert.equal(cardS.style.position, 'relative');
+});
+
+test('Regressão _requireInTeamId: NÃO remove Pokémon da equipe se o exemplar do Box falhar ao entrar no time', async () => {
+  const bridgeCode = fs.readFileSync(new URL('../src/bridge/page-bridge.js', import.meta.url), 'utf8');
+  const emittedEvents = [];
+  const docListeners = {};
+
+  class FakeWebSocket {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      this.listeners = {};
+      this.sent = [];
+    }
+    addEventListener(type, fn) {
+      (this.listeners[type] ||= []).push(fn);
+    }
+    send(data) {
+      this.sent.push(JSON.parse(data));
+    }
+    receiveServerFrame(obj) {
+      for (const fn of this.listeners.message || []) fn({ data: JSON.stringify(obj) });
+    }
+  }
+
+  const sandbox = {
+    window: null,
+    location: { href: 'https://pokeidle.io/app', host: 'pokeidle.io', hostname: 'pokeidle.io' },
+    URL,
+    setInterval,
+    clearInterval,
+    Date,
+    CustomEvent: class {
+      constructor(type, init) {
+        this.type = type;
+        this.detail = init?.detail;
+      }
+    },
+    WebSocket: FakeWebSocket,
+    document: {
+      documentElement: { dataset: {} },
+      addEventListener(type, fn) {
+        (docListeners[type] ||= []).push(fn);
+      },
+      dispatchEvent(ev) {
+        if (ev.type === '__pih_battle_ev') emittedEvents.push(JSON.parse(ev.detail));
+        for (const fn of docListeners[ev.type] || []) fn(ev);
+      },
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.window.top = sandbox.window;
+  vm.runInNewContext(bridgeCode, sandbox);
+
+  const ws = new sandbox.WebSocket('wss://pokeidle.io/ws');
+  ws.receiveServerFrame({
+    t: 'welcome',
+    hunts: [],
+    estado: {
+      noCentro: true,
+      activeId: 10,
+      pokemons: [
+        { id: 10, speciesId: 58, nome: 'Growlithe', level: 10, slot: 3, hp: 35, maxHp: 35 },
+        { id: 20, speciesId: 58, nome: 'Growlithe', level: 10, slot: null, hp: 35, maxHp: 35 },
+      ],
+    },
+  });
+
+  // Simula promoção onde o servidor NÃO coloca o id 20 na equipe (slot permanece null)
+  sandbox.document.dispatchEvent(
+    new sandbox.CustomEvent('__pih_cmd', {
+      detail: JSON.stringify({
+        cmd: 'teamOps.queue',
+        returnSlug: null,
+        label: 'Promover Growlithe',
+        ops: [
+          { t: 'colecao.mover', pokemonId: 20, para: 'colecao' },
+          { t: 'team.move', pokemonId: 20, slot: 4 },
+          { t: 'team.move', pokemonId: 10, slot: null, _requireInTeamId: 20 },
+        ],
+      }),
+    })
+  );
+
+  await new Promise((r) => setTimeout(r, 3200));
+  assert.ok(ws.sent.some((f) => f.t === 'colecao.mover' && f.pokemonId === 20 && f.para === 'colecao'));
+  assert.ok(ws.sent.some((f) => f.t === 'team.move' && f.pokemonId === 20 && f.slot === 4));
+  assert.equal(
+    ws.sent.some((f) => f.t === 'team.move' && f.pokemonId === 10 && f.slot === null),
+    false,
+    'NÃO pode remover Growlithe id 10 do time quando id 20 não entrou no time!'
+  );
+  assert.ok(emittedEvents.some((e) => e.kind === 'teamOpsWarn' && e.boxId === '20'));
+});
+
+test('Comparador de Pokémons: calcula diferenças exatas de Nota, IV Total, 6 IVs individuais, Potência e vencedor geral', () => {
+  const pkA = {
+    id: '1',
+    nome: 'Growlithe',
+    level: 25,
+    potencia: 2,
+    qualidade: 1.25,
+    nota: 1.85,
+    ivs: { hp: 20, atk: 28, def: 15, spAtk: 18, spDef: 16, speed: 22 },
+  };
+  const pkB = {
+    id: '2',
+    nome: 'Growlithe',
+    level: 12,
+    potencia: 3,
+    qualidade: 1.5,
+    nota: 2.42,
+    ivs: { hp: 29, atk: 30, def: 26, spAtk: 25, spDef: 24, speed: 27 },
+  };
+
+  const cmp = compareTwoPokemons(pkA, pkB);
+  assert.ok(cmp);
+  assert.equal(cmp.overallWinner, 'b');
+  assert.equal(cmp.metrics.nota.winner, 'b');
+  assert.equal(cmp.metrics.ivTotal.winner, 'b');
+  assert.equal(cmp.metrics.level.winner, 'a');
+  const atkRow = cmp.ivs.find((r) => r.key === 'atk');
+  assert.equal(atkRow.aVal, 28);
+  assert.equal(atkRow.bVal, 30);
+  assert.equal(atkRow.diff, -2);
+  assert.equal(atkRow.winner, 'b');
+  assert.match(cmp.summary, /Growlithe \(B\) vence/);
+
+  const diagB = diagnosePokemon(pkB);
+  assert.equal(diagB.tagText, '🌟 Excelente');
+  assert.match(diagB.headline, /Boa Potência \(P3\)/);
+  assert.match(diagB.statTip, /Atk 30/);
 });

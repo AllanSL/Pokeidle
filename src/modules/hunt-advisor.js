@@ -219,3 +219,67 @@ export function rankHuntsForPokemon(
     )
     .sort((a, b) => b.score - a.score || b.offMult - a.offMult || b.nivel - a.nivel);
 }
+
+/**
+ * Lista todas as espécies disponíveis nas hunts liberadas, ordenadas alfabeticamente,
+ * associando cada espécie à melhor rota liberada onde ela aparece (maior peso de spawn).
+ */
+export function listCatchableTargetSpecies(hunts, { trainerLevel = 1, unlockedSlugs = [] } = {}) {
+  const list = Array.isArray(hunts) ? hunts : [];
+  const safeTrainerLv = Math.max(1, Number(trainerLevel) || 1);
+  const bySpecies = new Map();
+
+  for (const h of list) {
+    if (!isCatalogHuntUnlocked(h, safeTrainerLv, unlockedSlugs)) continue;
+    const huntLv = Math.max(1, Number(h.nivel) || 1);
+    const speciesList =
+      Array.isArray(h.especies) && h.especies.length > 0
+        ? h.especies
+        : h.nome
+        ? [{ pokeId: null, nome: h.nome, pontos: 1 }]
+        : [];
+
+    for (const sp of speciesList) {
+      const rawName = String(sp?.nome || '').trim();
+      const key = normalizeText(rawName);
+      if (!key) continue;
+      const pontos = Math.max(1, Number(sp?.pontos) || 1);
+      const cur = bySpecies.get(key);
+      const isBetter =
+        !cur ||
+        pontos > cur.points ||
+        (pontos === cur.points && huntLv < cur.bestHuntLevel);
+
+      if (isBetter) {
+        bySpecies.set(key, {
+          name: rawName,
+          norm: key,
+          pokeId: sp?.pokeId ?? null,
+          bestSlug: String(h.slug),
+          bestHuntName: String(h.nome || h.slug),
+          bestHuntLevel: huntLv,
+          bestArea: String(h.regiao || h.area || 'Kanto'),
+          points: pontos,
+        });
+      }
+    }
+  }
+
+  return [...bySpecies.values()].sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+}
+
+/**
+ * Encontra a melhor hunt liberada onde uma espécie-alvo aparece.
+ */
+export function findHuntForTargetSpecies(
+  targetSpecies,
+  hunts,
+  { trainerLevel = 1, unlockedSlugs = [] } = {}
+) {
+  const norm = normalizeText(String(targetSpecies || '').split(/[,;\n]/)[0] || '');
+  if (!norm) return null;
+  const all = listCatchableTargetSpecies(hunts, { trainerLevel, unlockedSlugs });
+  const exact = all.find((s) => s.norm === norm);
+  if (exact) return exact;
+  return all.find((s) => s.norm.includes(norm) || norm.includes(s.norm)) || null;
+}

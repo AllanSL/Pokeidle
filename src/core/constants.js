@@ -225,6 +225,7 @@ export const DEFAULT_CONFIG = {
     minTrainHpPct: 75,
     autoEvolve: false,
     autoStoreDuplicates: false,
+    autoUpgradeFromBox: false,
     duplicateCriterion: 'rank', // 'rank' | 'iv' | 'level' | 'potencia'
     duplicateScope: 'team', // 'team' | 'collection' | 'both'
     duplicateProtectShiny: true,
