@@ -38,13 +38,15 @@ const INLINE_CSS = `
   .${BADGE_CLASS}.mult-bad { background: rgba(239, 68, 68, 0.26); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.65); }
   .${BADGE_CLASS}.pih-box-corner {
     position: absolute;
-    top: 3px;
-    right: 3px;
+    top: 6px;
+    left: 6px;
     margin-left: 0;
     z-index: 4;
     pointer-events: auto;
-    backdrop-filter: blur(2px);
-    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+    backdrop-filter: blur(3px);
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.6);
+    font-size: 10.5px;
+    padding: 2px 6px;
   }
 `;
 
@@ -169,32 +171,96 @@ function getPokeFromMeta(pokemonMeta, id) {
   };
 }
 
+function getSpacedText(el) {
+  if (!el) return '';
+  if (typeof el.innerText === 'string' && el.innerText.trim()) {
+    return el.innerText.replace(/\s+/g, ' ').trim();
+  }
+  if (el.childNodes && el.childNodes.length > 0) {
+    const parts = [];
+    const walk = (node) => {
+      if (!node) return;
+      if (node.nodeType === 3) {
+        const t = String(node.nodeValue || '').trim();
+        if (t) parts.push(t);
+        return;
+      }
+      if (node.childNodes && node.childNodes.length > 0) {
+        for (const ch of node.childNodes) walk(ch);
+      } else {
+        const t = String(node.textContent || '').trim();
+        if (t) parts.push(t);
+      }
+    };
+    walk(el);
+    if (parts.length > 0) return parts.join(' ').replace(/\s+/g, ' ').trim();
+  }
+  return String(el.textContent || '').replace(/\s+/g, ' ').trim();
+}
+
+export function parseCardStatsFromText(rawText) {
+  const txt = String(rawText || '').replace(/\s+/g, ' ').trim();
+  if (!txt || txt.length > 420) return null;
+
+  // Tolerante mesmo se spans adjacentes ficarem colados sem espaço (ex: "DepotP1IV 106Q 1,474N 2,449117")
+  const nMatch = txt.match(/(?:^|[^A-Za-z])N\s*(\d+[.,]\d{1,3})/i);
+  const ivMatch = txt.match(/(?:^|[^A-Za-z])IV\s*(\d{1,3})(?!\d)/i);
+  const pMatch = txt.match(/(?:^|[^A-Z])P([1-5])(?!\d)/);
+  const qMatch = txt.match(/(?:^|[^A-Za-z])Q\s*(\d+[.,]\d{1,3})/i);
+
+  // Precisa ter pelo menos Nota + (IV ou Potência/Qualidade) para garantir que é um card de Pokémon
+  if (!nMatch || (!ivMatch && !pMatch && !qMatch)) return null;
+
+  const toNum = (m) => (m ? parseFloat(m[1].replace(',', '.')) : null);
+  const nota = toNum(nMatch);
+  const iv = ivMatch ? parseInt(ivMatch[1], 10) : null;
+  const potencia = pMatch ? parseInt(pMatch[1], 10) : null;
+  const qualidade = toNum(qMatch);
+
+  if (!Number.isFinite(nota)) return null;
+  return { iv, potencia, qualidade, nota };
+}
+
+function placeCornerBadge(doc, dom, el, rated, pk) {
+  try {
+    const pos = dom.win?.getComputedStyle?.(el)?.position;
+    if (!pos || pos === 'static') el.style.position = 'relative';
+  } catch {
+    // ignore
+  }
+  const tooltip = buildTooltip(rated, null, pk);
+  upsertBadge(doc, el, 'box-rank', {
+    text: `Rank ${rated.rank}`,
+    cls: `${rated.tierClass} pih-box-corner`,
+    title: tooltip,
+  });
+}
+
+const NOTA_PILL_RE = /^N\s*\d+[.,]\d{1,3}$/i;
+
 /**
- * Injeta selos de Rank (S+..D) em todos os cards/linhas de Pokémon visíveis dentro de modais
- * (Box, Depósito, Coleção, Mochila, Mercado, etc.) usando os dados reais da ponte.
+ * Injeta selos de Rank (S+..D) em todos os cards/linhas de Pokémon visíveis em qualquer tela do jogo
+ * (Market Comprar/Vender, Box, Depósito, Coleção, Mochila, Sacrifício, etc.).
  */
 function syncBoxModalBadges(ctx, doc, reSync) {
   const { state, dom } = ctx;
-  const pokemonMeta = state.bridge?.pokemonMeta;
-  if (!pokemonMeta || typeof pokemonMeta !== 'object') return;
+  const pokemonMeta = state.bridge?.pokemonMeta || {};
+  const badgedCards = new Set();
 
   const modalRoots = dom
     .$$('.modal-caixa, .modal, #bolsa-corpo, #modal-corpo, [role="dialog"]')
     .filter((el) => dom.isVisible(el));
 
-  if (modalRoots.length === 0) return;
+  if (modalRoots[0]) {
+    ensureObserverOn('box-modal', modalRoots[0], reSync, { childList: true, subtree: true });
+  }
 
-  // Observa o modal principal aberto para atualizar instantaneamente ao trocar de aba/página/filtro na Box
-  ensureObserverOn('box-modal', modalRoots[0], reSync, { childList: true, subtree: true });
-
+  // Pass 1: Cards identificados por data-id dentro de modais (acesso completo aos 6 IVs via ponte)
   const idSelector = '[data-id], [data-pokemon-id], [data-poke-id], [data-pk-id], [data-pid]';
-  const seenElements = new Set();
-
   for (const root of modalRoots) {
     const candidates = dom.$$(idSelector, root);
     for (const el of candidates) {
-      if (seenElements.has(el)) continue;
-      seenElements.add(el);
+      if (badgedCards.has(el)) continue;
       if (el.closest?.(`#${SEL.teamList.replace('#', '')}`)) continue;
 
       const rawId = extractElementPokemonId(el);
@@ -202,7 +268,6 @@ function syncBoxModalBadges(ctx, doc, reSync) {
       const pk = getPokeFromMeta(pokemonMeta, rawId);
       if (!pk) continue;
 
-      // Evita duplicar selo em botões filhos que repetem o mesmo data-id do card pai
       let parent = el.parentElement;
       let hasSameIdAncestor = false;
       while (parent && parent !== root) {
@@ -217,9 +282,10 @@ function syncBoxModalBadges(ctx, doc, reSync) {
       const rated = ratePokemonStats(pk);
       if (!rated || rated.score == null) continue;
 
+      badgedCards.add(el);
       const nameHost =
         dom.$('.pl-nome, .pk-nome, .poke-nome, .dp-nome, .col-nome, .card-nome, .nome', el) || null;
-      const tooltip = buildTooltip(rated, null);
+      const tooltip = buildTooltip(rated, null, pk);
 
       if (nameHost) {
         upsertBadge(doc, nameHost, 'box-rank', {
@@ -228,20 +294,97 @@ function syncBoxModalBadges(ctx, doc, reSync) {
           title: tooltip,
         });
       } else {
-        // Card/tile compacto sem elemento de nome dedicado: posiciona selo no canto superior direito
-        try {
-          const pos = dom.win?.getComputedStyle?.(el)?.position;
-          if (!pos || pos === 'static') el.style.position = 'relative';
-        } catch {
-          // ignore
-        }
-        upsertBadge(doc, el, 'box-rank', {
-          text: rated.rank,
-          cls: `${rated.tierClass} pih-box-corner`,
-          title: tooltip,
-        });
+        placeCornerBadge(doc, dom, el, rated, pk);
       }
     }
+  }
+
+  // Pass 2: Localiza diretamente os pills "N X,XXX" visíveis em qualquer tela (Market Comprar/Vender, Box, Depósito, Coleção)
+  // e sobe até o card individual MAIS INTERNO do Pokémon (nunca sobe para o grid/modal!).
+  const uniqueScanRoots = [];
+  const rawRoots = modalRoots.length > 0 ? modalRoots : doc.body ? [doc.body] : [];
+  for (const r of rawRoots) {
+    if (!rawRoots.some((other) => other !== r && typeof other.contains === 'function' && other.contains(r))) {
+      uniqueScanRoots.push(r);
+    }
+  }
+  let observedGrid = null;
+
+  for (const root of uniqueScanRoots) {
+    const allEls = dom.$$('span, div, b, small, p, li', root);
+    const notaPills = [];
+    for (const el of allEls) {
+      if (el.children && el.children.length > 0) continue;
+      const t = String(el.textContent || '').trim();
+      if (t.length >= 4 && t.length <= 12 && NOTA_PILL_RE.test(t)) {
+        if (el.closest?.('#pih-companion-root')) continue;
+        if (el.closest?.(`#${SEL.teamList.replace('#', '')}`)) continue;
+        if (dom.isVisible(el)) notaPills.push(el);
+      }
+    }
+
+    if (notaPills.length === 0) continue;
+
+    const countNotaInside = (ancestor) => {
+      if (!ancestor || typeof ancestor.contains !== 'function') return 1;
+      let c = 0;
+      for (const pill of notaPills) {
+        if (ancestor.contains(pill)) c++;
+        if (c > 1) return c;
+      }
+      return c;
+    };
+
+    const isCardSized = (el) => {
+      if (typeof el.getBoundingClientRect !== 'function') return true;
+      const rect = el.getBoundingClientRect();
+      if (!rect || (!rect.width && !rect.height)) return true;
+      return rect.width <= 460 && rect.height <= 460;
+    };
+
+    for (const pill of notaPills) {
+      let cur = pill.parentElement;
+      let fallbackCard = null;
+      let chosenCard = null;
+      let depth = 0;
+
+      while (cur && cur !== root && cur !== doc.body && depth < 5) {
+        if (countNotaInside(cur) > 1) {
+          if (!observedGrid) observedGrid = cur;
+          break;
+        }
+        if (!isCardSized(cur)) break;
+
+        const parsed = parseCardStatsFromText(getSpacedText(cur));
+        if (parsed) {
+          if (!fallbackCard) fallbackCard = { el: cur, parsed };
+          // Assim que encontrar o card mais interno que contém o sprite (<img>) ou botão de ação, PARA imediatamente!
+          const hasMediaOrAction = Boolean(cur.querySelector?.('img, button'));
+          if (hasMediaOrAction) {
+            chosenCard = { el: cur, parsed };
+            if (!observedGrid && cur.parentElement && cur.parentElement !== doc.body) {
+              observedGrid = cur.parentElement;
+            }
+            break;
+          }
+        }
+        cur = cur.parentElement;
+        depth++;
+      }
+
+      const bestCard = chosenCard || fallbackCard;
+      if (!bestCard || badgedCards.has(bestCard.el)) continue;
+      if (bestCard.el.querySelector?.(`.${BADGE_CLASS}[data-pih-slot="box-rank"]`)) continue;
+
+      const rated = ratePokemonStats(bestCard.parsed);
+      if (!rated || rated.score == null) continue;
+      badgedCards.add(bestCard.el);
+      placeCornerBadge(doc, dom, bestCard.el, rated, bestCard.parsed);
+    }
+  }
+
+  if (observedGrid) {
+    ensureObserverOn('stat-cards-grid', observedGrid, reSync, { childList: true, subtree: true });
   }
 }
 
@@ -282,6 +425,7 @@ export function syncGameOverlays(ctx) {
     // 1) Selos de Rank na lista lateral da equipe do jogo (#time .poke-linha)
     const teamRows = dom.$$(`${SEL.teamList} ${SEL.teamRow}`);
     teamRows.forEach((row, idx) => {
+      if (activeCard && (row === activeCard || row.contains?.(activeCard))) return;
       const rowId = row.getAttribute('data-id') || '';
       const detail =
         bridgeTeam.find((b) => rowId && String(b.id) === String(rowId)) ||
@@ -324,10 +468,25 @@ export function syncGameOverlays(ctx) {
 
     // 2) Selo de Rank + IV% no card do Pokémon Ativo (#ativo-card .ativo-nome)
     if (activeCard) {
-      const activeHost = dom.$(SEL.ativoNome, activeCard) || activeCard;
+      const activeNameEl = dom.$(SEL.ativoNome, activeCard);
+      const activeHost = activeNameEl || activeCard;
+      // Remove eventual selo duplicado solto diretamente no rodapé de #ativo-card
+      if (activeNameEl && activeCard.children) {
+        for (const ch of [...activeCard.children]) {
+          if (ch.dataset?.pihSlot === 'active-rank') ch.remove();
+        }
+      }
+      const bridgeActiveId = state.bridge?.activeId;
       const activeRowId = dom.$(SEL.teamRowActive)?.getAttribute('data-id') || '';
+      const activeCardId = activeCard.getAttribute?.('data-id') || '';
+      const activeNameTxt = activeNameEl
+        ? String(activeNameEl.textContent || '').replace(/Nv\s*\d+.*/i, '').replace(/★.*/, '').trim().toLowerCase()
+        : '';
       const activeDetail =
-        bridgeTeam.find((b) => activeRowId && String(b.id) === String(activeRowId)) ||
+        (bridgeActiveId != null && bridgeTeam.find((b) => String(b.id) === String(bridgeActiveId))) ||
+        (activeCardId && bridgeTeam.find((b) => String(b.id) === String(activeCardId))) ||
+        (activeRowId && bridgeTeam.find((b) => String(b.id) === String(activeRowId))) ||
+        (activeNameTxt && bridgeTeam.find((b) => String(b.nome || '').toLowerCase() === activeNameTxt)) ||
         bridgeTeam[0] ||
         null;
       const rated = activeDetail ? ratePokemonStats(activeDetail) : null;
@@ -340,7 +499,7 @@ export function syncGameOverlays(ctx) {
         upsertBadge(doc, activeHost, 'active-rank', {
           text: `${rated.rank}${ivTxt}`,
           cls: rated.tierClass,
-          title: buildTooltip(rated, boxTip),
+          title: buildTooltip(rated, boxTip, activeDetail),
         });
       } else {
         removeBadge(activeHost, 'active-rank');
