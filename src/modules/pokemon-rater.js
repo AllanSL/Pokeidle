@@ -34,8 +34,8 @@ export function extractIvSummary(pk) {
     }
   }
 
-  const rawIv = Number(pk.iv);
-  const total = Number.isFinite(rawIv) && rawIv >= 0 ? rawIv : sumFromObj;
+  const rawIv = pk.iv != null && pk.iv !== '' ? Number(pk.iv) : NaN;
+  const total = Number.isFinite(rawIv) && rawIv > 0 ? rawIv : sumFromObj != null ? sumFromObj : Number.isFinite(rawIv) && rawIv === 0 ? 0 : null;
   const pct = total != null ? Math.max(0, Math.min(100, Math.round((total / MAX_TOTAL_IV) * 100))) : null;
 
   return { total, pct, breakdown };
