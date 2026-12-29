@@ -45,7 +45,7 @@ export const HUD_CSS = `
     overflow: hidden;
     display: flex;
     flex-direction: column;
-    transition: width 0.22s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.2s ease;
+    transition: box-shadow 0.2s ease;
   }
 
   /* Modo minimizado: pílula compacta e discreta */

@@ -47,7 +47,7 @@ export function createHudController(ctx) {
           <div class="brand">
             <span class="dot" id="pih-dot"></span>
             <span>PokeIdle Companion</span>
-            <span class="brand-ver">v1.15</span>
+            <span class="brand-ver">v1.16</span>
           </div>
           <div class="head-btns">
             <button class="icon-btn" id="btn-pause" title="Pausar / Retomar">${config.paused ? '▶' : '⏸'}</button>
@@ -512,7 +512,21 @@ export function createHudController(ctx) {
     });
 
     refs.btnMin.addEventListener('click', () => {
-      config.hud.minimized = !config.hud.minimized;
+      const vw = win.innerWidth || 1280;
+      const expandedW = Math.min(540, Math.max(268, vw - 24));
+      const minimizedW = 268;
+      const prevW = hostEl?.getBoundingClientRect?.().width || (config.hud.minimized ? minimizedW : expandedW);
+      const nextMinimized = !config.hud.minimized;
+      const nextW = nextMinimized ? minimizedW : expandedW;
+
+      // Mantém a borda direita fixa: expande para a esquerda e colapsa para a direita!
+      const rightEdge = (Number(config.hud.left) || 0) + prevW;
+      const maxLeft = Math.max(4, vw - nextW - 4);
+      config.hud.left = Math.max(4, Math.min(maxLeft, Math.round(rightEdge - nextW)));
+      config.hud.minimized = nextMinimized;
+      if (hostEl) {
+        hostEl.style.left = `${config.hud.left}px`;
+      }
       ctx.saveConfig();
       render();
     });
