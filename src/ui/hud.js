@@ -1,7 +1,8 @@
-import { HUD_HOST_ID, TYPE_LABELS_PT } from '../core/constants.js';
-import { formatCompactPt, escapeHtml } from '../core/utils.js';
+import { VERSION, HUD_HOST_ID, TYPE_LABELS_PT } from '../core/constants.js';
+import { formatCompactPt, formatRatePerHour, formatDurationShort, escapeHtml } from '../core/utils.js';
 import { HUD_CSS } from './hud-styles.js';
 import { computeLiveMetrics, goQuickBestXpHunt, benchmarkBestXpHunt, goToRecommendedSlug } from '../modules/xp-grind.js';
+import { computeCaptureRateMetrics, createCaptureTracker } from '../modules/target-capture.js';
 import {
   rankHuntsForPokemon,
   getSpeciesCatalogSize,
@@ -47,7 +48,7 @@ export function createHudController(ctx) {
           <div class="brand">
             <span class="dot" id="pih-dot"></span>
             <span>PokeIdle Companion</span>
-            <span class="brand-ver">v1.16</span>
+            <span class="brand-ver">v${VERSION}</span>
           </div>
           <div class="head-btns">
             <button class="icon-btn" id="btn-pause" title="Pausar / Retomar">${config.paused ? '▶' : '⏸'}</button>
@@ -75,6 +76,10 @@ export function createHudController(ctx) {
             <div class="metric-chip">
               <span class="sum-lbl">Abates/m</span>
               <span class="sum-val" id="sum-kpm">—</span>
+            </div>
+            <div class="metric-chip">
+              <span class="sum-lbl">Cap/h</span>
+              <span class="sum-val cap-rate-val" id="sum-cph">—</span>
             </div>
           </div>
           <div class="sum-item wide target-banner" id="sum-target-row" style="display:none">
@@ -176,6 +181,34 @@ export function createHudController(ctx) {
 
           <!-- ABA 2: CAPTURA & ALVO -->
           <div class="pane" data-pane="capture">
+            <div class="card">
+              <div class="card-title">
+                <span>📊 Ritmo de Capturas</span>
+                <div class="row" style="gap:6px">
+                  <span class="pill-time" id="lbl-cap-elapsed">0s</span>
+                  <button class="btn sm" id="btn-reset-cap-rate" title="Zerar contador de Capturas/h">Zerar</button>
+                </div>
+              </div>
+              <div class="cap-stats-grid">
+                <div class="metric-chip">
+                  <span class="sum-lbl">Capturas/h</span>
+                  <span class="sum-val cap-rate-val" id="cap-rate-session">—</span>
+                </div>
+                <div class="metric-chip">
+                  <span class="sum-lbl">Ritmo (10m)</span>
+                  <span class="sum-val" id="cap-rate-10m">—</span>
+                </div>
+                <div class="metric-chip">
+                  <span class="sum-lbl">Sessão / 1h</span>
+                  <span class="sum-val" id="cap-total-1h">0 (0/1h)</span>
+                </div>
+                <div class="metric-chip">
+                  <span class="sum-lbl">Acerto Bolas</span>
+                  <span class="sum-val" id="cap-efficiency">—</span>
+                </div>
+              </div>
+            </div>
+
             <div class="card highlight">
               <div class="card-title">
                 <span>🎯 Caçar Pokémon e Parar</span>
@@ -498,6 +531,7 @@ export function createHudController(ctx) {
     refs.sumLoc = q('#sum-loc');
     refs.sumXph = q('#sum-xph');
     refs.sumKpm = q('#sum-kpm');
+    refs.sumCph = q('#sum-cph');
     refs.sumTargetRow = q('#sum-target-row');
     refs.sumTarget = q('#sum-target');
     refs.foot = q('#pih-foot');
@@ -603,6 +637,11 @@ export function createHudController(ctx) {
     });
 
     // ABA 2: Captura & Alvo
+    q('#btn-reset-cap-rate').addEventListener('click', () => {
+      state.captureTracker = createCaptureTracker(Date.now());
+      ctx.setNote('Contador de Capturas/h zerado.');
+      render();
+    });
     q('#tog-target-mode').addEventListener('click', () => {
       config.capture.targetModeEnabled = !config.capture.targetModeEnabled;
       if (config.capture.targetModeEnabled) state.manualCenterHold = false;
@@ -1000,6 +1039,11 @@ export function createHudController(ctx) {
 
     refs.sumXph.textContent = metrics.xpPerHour > 0 ? formatCompactPt(metrics.xpPerHour) : '—';
     refs.sumKpm.textContent = metrics.killsPerMin > 0 ? String(metrics.killsPerMin) : '—';
+    const capMetrics = computeCaptureRateMetrics(state.captureTracker);
+    const liveCapRate = capMetrics.capturesPerHour > 0 ? capMetrics.capturesPerHour : metrics.capturesPerHour;
+    if (refs.sumCph) {
+      refs.sumCph.textContent = formatRatePerHour(liveCapRate);
+    }
 
     if (config.capture.targetModeEnabled && config.capture.targetSpecies.trim()) {
       refs.sumTargetRow.style.display = 'flex';
@@ -1166,6 +1210,23 @@ export function createHudController(ctx) {
     }
 
     // Aba 2
+    const capRate = computeCaptureRateMetrics(state.captureTracker);
+    const capElapsedEl = q('#lbl-cap-elapsed');
+    if (capElapsedEl) capElapsedEl.textContent = formatDurationShort(capRate.elapsedSec);
+    const capSessEl = q('#cap-rate-session');
+    if (capSessEl) capSessEl.textContent = formatRatePerHour(capRate.capturesPerHour);
+    const cap10mEl = q('#cap-rate-10m');
+    if (cap10mEl) cap10mEl.textContent = formatRatePerHour(capRate.recentCapturesPerHour);
+    const capTotEl = q('#cap-total-1h');
+    if (capTotEl) capTotEl.textContent = `${capRate.totalCaptures} (${capRate.last60mCaptures}/1h)`;
+    const capEffEl = q('#cap-efficiency');
+    if (capEffEl) {
+      capEffEl.textContent =
+        capRate.catchRatePct != null
+          ? `${capRate.catchRatePct}% (${capRate.totalCaptures}/${capRate.ballsThrown})`
+          : '—';
+    }
+
     setToggleVisual('#tog-target-mode', config.capture.targetModeEnabled);
     const targetSel = q('#sel-target-species');
     if (targetSel && shadow.activeElement !== targetSel) {

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 
+import { VERSION } from '../src/core/constants.js';
 import {
   parseNumber,
   parseLevel,
@@ -11,6 +12,8 @@ import {
   parseCombatLogEntry,
   getTypeMultiplier,
   parseManualQueue,
+  formatRatePerHour,
+  formatDurationShort,
 } from '../src/core/utils.js';
 import {
   shouldRetreatToSaferRoute,
@@ -22,6 +25,14 @@ import {
   isShinyCaidoButton,
   shouldThrowAtCaido,
   handleTargetCaptured,
+  createCaptureTracker,
+  recordCaptureEvent,
+  computeCaptureRateMetrics,
+  processCaidosContainer,
+  processBridgeCaidos,
+  selectBestBallIdFromBridge,
+  isPocketModeActive,
+  isCaptureControlClickable,
 } from '../src/modules/target-capture.js';
 import { chooseNextTeamPokemon, evaluateEvolutionDialogRows } from '../src/modules/team-trainer.js';
 import { computeLiveMetrics, scoreHuntMetrics, createSessionRecord } from '../src/modules/xp-grind.js';
@@ -275,7 +286,8 @@ test('Treino de Equipe & Telemetria & Bundles dist/*', () => {
   assert.ok(selectRecoveryCandidate([{ regionName: 'Rota 1', areaLevel: 3, title: 'Pidgey', labelText: 'Nv 3', signature: 'r1' }], { pokeLevel: 5 }));
 
   const manifest = JSON.parse(fs.readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
-  assert.equal(manifest.version, '1.16.5');
+  assert.equal(manifest.version, VERSION);
+  assert.equal(manifest.version, '1.17.1');
 
   for (const rel of ['dist/page-bridge.js', 'dist/content-early.js', 'dist/content.js', 'dist/pokeidle-companion.user.js']) {
     const code = fs.readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8');
@@ -1373,4 +1385,324 @@ test('Selos de Rank no Market (Comprar/Vender): lê P / IV / Q / N direto dos ca
   assert.equal(singleBadges.length, 1, 'Deve criar exatamente 1 selo mesmo com modal aninhado e apenas 1 card');
   assert.equal(singleBadges[0].parentElement, singleCard, 'O selo DEVE ficar dentro do card do Poliwhirl, nunca no cabeçalho do Market!');
   assert.equal(singleBadges[0].textContent, 'Rank S');
+});
+
+test('Capturas/h: rastreia ritmo da sessão, janela de 10m/1h, eficiência de bolas e deduplica fontes', () => {
+  assert.equal(formatRatePerHour(0), '—');
+  assert.equal(formatRatePerHour(4.54), '4,5/h');
+  assert.equal(formatRatePerHour(42.4), '42/h');
+  assert.equal(formatDurationShort(45), '45s');
+  assert.equal(formatDurationShort(125), '2m 05s');
+  assert.equal(formatDurationShort(3720), '1h 02m');
+
+  const t0 = 1_000_000;
+  const ctx = {
+    state: {
+      stats: { captures: 0, ballsThrown: 0 },
+      session: createSessionRecord({ key: 'Rota 1 · nível 3', targetName: 'Pidgey', targetLevel: 3 }, { name: 'Pikachu', level: 10, hpPercent: 100 }, null, null, t0),
+      captureTracker: createCaptureTracker(t0),
+      lastBridgeCaptureAt: 0,
+      lastLogCaptureAt: 0,
+    },
+  };
+
+  // 1) Captura via bridge + evento duplicado no log 100ms depois + painel 500ms depois -> conta apenas 1x!
+  assert.equal(recordCaptureEvent(ctx, { source: 'bridge', count: 1, now: t0 + 60_000 }), true);
+  assert.equal(recordCaptureEvent(ctx, { source: 'log', count: 1, now: t0 + 60_100 }), false);
+  assert.equal(recordCaptureEvent(ctx, { source: 'panel', count: 1, now: t0 + 60_500 }), false);
+  assert.equal(ctx.state.stats.captures, 1);
+  assert.equal(ctx.state.session.logCaptures, 1);
+
+  // 2) Mais capturas ao longo de 30 minutos (15 capturas no total: 5 nos primeiros 20m + 10 nos últimos 10m)
+  for (let i = 1; i < 5; i++) {
+    recordCaptureEvent(ctx, { source: 'bridge', count: 1, now: t0 + (i + 1) * 3 * 60_000 });
+  }
+  for (let i = 0; i < 10; i++) {
+    recordCaptureEvent(ctx, { source: 'bridge', count: 1, now: t0 + 21 * 60_000 + i * 45_000 });
+  }
+  ctx.state.captureTracker.ballsThrown = 25;
+
+  const now30m = t0 + 30 * 60_000;
+  const rate = computeCaptureRateMetrics(ctx.state.captureTracker, now30m);
+  assert.equal(rate.totalCaptures, 15);
+  assert.equal(rate.capturesPerHour, 30, '15 capturas em 30 min = 30/h na sessão');
+  assert.equal(rate.last10mCaptures, 10, '10 capturas nos últimos 10 min');
+  assert.equal(rate.recentCapturesPerHour, 60, '10 capturas em 10 min = 60/h no ritmo recente');
+  assert.equal(rate.last60mCaptures, 15);
+  assert.equal(rate.catchRatePct, 60, '15 capturas em 25 bolas = 60%');
+
+  // 3) computeLiveMetrics também calcula capturesPerHour (via log e via painel)
+  const liveLog = computeLiveMetrics(ctx.state.session, now30m);
+  assert.equal(liveLog.captures, 15);
+  assert.equal(liveLog.capturesPerHour, 30);
+
+  const startSnap = { abates: 10, capturas: 2, xpPokemon: 1000, gold: 500, revivesUsados: 0, pocoesUsadas: 0, xpPokemonH: 0, goldH: 0 };
+  const endSnap = { abates: 40, capturas: 14, xpPokemon: 4000, gold: 1100, revivesUsados: 0, pocoesUsadas: 0, xpPokemonH: 0, goldH: 0 };
+  const panelRec = createSessionRecord({ key: 'Rota 2 · nível 5', targetName: 'Rattata', targetLevel: 5 }, { name: 'Pikachu', level: 10, hpPercent: 90 }, startSnap, null, t0);
+  panelRec.latestSnap = endSnap;
+  const livePanel = computeLiveMetrics(panelRec, t0 + 15 * 60_000);
+  assert.equal(livePanel.captures, 12);
+  assert.equal(livePanel.capturesPerHour, 48, '12 capturas em 15 min = 48/h');
+});
+
+test('Modo Pocket: captura automática continua clicando em caídos e Pokébolas mesmo com container oculto', async () => {
+  let ballClicked = false;
+  let caidoClicked = false;
+
+  const hiddenAtivoCard = {
+    isConnected: true,
+    offsetParent: null,
+    getBoundingClientRect: () => ({ width: 0, height: 0 }),
+    closest: () => null,
+  };
+  const hiddenBallBtn = {
+    isConnected: true,
+    offsetParent: null,
+    disabled: false,
+    classList: { contains: () => false },
+    getAttribute: (a) => (a === 'title' ? 'Ultra Ball (12)' : null),
+    querySelector: () => null,
+    getBoundingClientRect: () => ({ width: 0, height: 0 }),
+    closest: () => null,
+    click: () => {
+      ballClicked = true;
+    },
+  };
+  const hiddenCaidoBtn = {
+    isConnected: true,
+    offsetParent: null,
+    disabled: false,
+    className: 'caido',
+    classList: { contains: () => false },
+    textContent: 'Abra Nv 30 5s',
+    dataset: {},
+    getAttribute: () => null,
+    querySelector: () => null,
+    getBoundingClientRect: () => ({ width: 0, height: 0 }),
+    closest: () => null,
+    click: () => {
+      caidoClicked = true;
+    },
+  };
+  const caidosHost = {
+    isConnected: true,
+    offsetParent: null,
+    querySelectorAll: () => [hiddenCaidoBtn],
+    getBoundingClientRect: () => ({ width: 0, height: 0 }),
+    closest: () => null,
+  };
+  const ballsHost = {
+    isConnected: true,
+    offsetParent: null,
+    querySelectorAll: () => [hiddenBallBtn],
+    getBoundingClientRect: () => ({ width: 0, height: 0 }),
+    closest: () => null,
+  };
+
+  const fakeDoc = {
+    documentElement: { className: 'pocket-mode' },
+    body: { className: '' },
+    querySelector: (sel) => {
+      if (sel === '#ativo-card') return hiddenAtivoCard;
+      if (sel === '#caidos-lista') return caidosHost;
+      if (sel === '#caidos-bolas') return ballsHost;
+      return null;
+    },
+    querySelectorAll: () => [],
+  };
+
+  const bridge = { hasState: true, noCentro: false, huntSlug: 'rota-24' };
+  const dom = createDomHelpers(fakeDoc, {}, () => bridge);
+  dom.randomDelay = () => 0;
+
+  const ctx = {
+    config: {
+      paused: false,
+      capture: {
+        autoCatchEnabled: true,
+        prioritizeExpiring: true,
+        ballPref: 'ultra',
+        shinyGuard: true,
+        shinySound: false,
+        shinyBall: 'best',
+        targetModeEnabled: false,
+        targetSpecies: '',
+      },
+    },
+    state: {
+      alive: true,
+      shinyOnScreen: false,
+      notifiedShinies: new Set(),
+      throwPending: false,
+      throwTimer: null,
+      lastThrowAt: Date.now() - 5000,
+      lastThrownSpecies: '',
+      lastThrownAt: 0,
+      observedCaidosNode: null,
+      bridge,
+      stats: { ballsThrown: 0, shiniesSeen: 0, captures: 0 },
+      captureTracker: createCaptureTracker(),
+    },
+    dom,
+    isAlive: () => true,
+    setNote: () => {},
+    pushEvent: () => {},
+  };
+
+  assert.equal(dom.isInteractable(hiddenCaidoBtn), false, 'DOM normal considera o botão oculto não-interagível');
+  assert.equal(isPocketModeActive(ctx), true, 'Deve detectar Modo Pocket ativo');
+  assert.equal(isCaptureControlClickable(ctx, hiddenCaidoBtn), true, 'Em Modo Pocket, botão conectado e ativo deve ser clicável');
+
+  processCaidosContainer(ctx, caidosHost);
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(ballClicked, true, 'Deve selecionar a Pokébola mesmo oculta no Modo Pocket');
+  assert.equal(caidoClicked, true, 'Deve clicar no Pokémon caído mesmo oculto no Modo Pocket');
+  assert.equal(ctx.state.stats.ballsThrown, 1);
+  assert.equal(ctx.state.captureTracker.ballsThrown, 1);
+});
+
+test('Modo Pocket via WebSocket (page-bridge): rastreia campo.mobs caídos e envia ball.throw mesmo sem #caidos-lista no DOM', async () => {
+  const bridgeCode = fs.readFileSync(new URL('../src/bridge/page-bridge.js', import.meta.url), 'utf8');
+  const emittedStates = [];
+  const docListeners = {};
+
+  class FakeWebSocket {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      this.listeners = {};
+      this.sent = [];
+    }
+    addEventListener(type, fn) {
+      (this.listeners[type] ||= []).push(fn);
+    }
+    send(data) {
+      this.sent.push(JSON.parse(data));
+    }
+    receiveServerFrame(obj) {
+      for (const fn of this.listeners.message || []) {
+        fn({ data: JSON.stringify(obj) });
+      }
+    }
+  }
+
+  const sandbox = {
+    window: null,
+    location: { href: 'https://pokeidle.io/app', host: 'pokeidle.io', hostname: 'pokeidle.io' },
+    URL,
+    Date,
+    CustomEvent: class {
+      constructor(type, init) {
+        this.type = type;
+        this.detail = init?.detail;
+      }
+    },
+    WebSocket: FakeWebSocket,
+    document: {
+      documentElement: { dataset: {} },
+      addEventListener(type, fn) {
+        (docListeners[type] ||= []).push(fn);
+      },
+      dispatchEvent(ev) {
+        if (ev.type === '__pih_state') emittedStates.push(JSON.parse(ev.detail));
+        for (const fn of docListeners[ev.type] || []) fn(ev);
+      },
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.window.top = sandbox.window;
+
+  vm.runInNewContext(bridgeCode, sandbox);
+
+  const ws = new sandbox.WebSocket('wss://pokeidle.io/ws');
+  ws.receiveServerFrame({
+    t: 'welcome',
+    catalogoBolas: [
+      { id: 1, nome: 'Poke Ball' },
+      { id: 2, nome: 'Great Ball' },
+      { id: 3, nome: 'Super Ball' },
+      { id: 4, nome: 'Ultra Ball' },
+      { id: 5, nome: 'Beast Ball' },
+    ],
+    hunts: [{ slug: 'torre-lavander', nome: 'Torre de Lavander', area: 'kanto', nivel: 35 }],
+    estado: {
+      level: 40,
+      noCentro: false,
+      huntSlug: 'torre-lavander',
+      balls: { 1: 100, 4: 50 },
+      pokemons: [{ id: 1, slot: 0, hp: 100, maxHp: 100 }],
+    },
+  });
+
+  // Servidor envia mob Gastly caindo no slot 7 (morto: x=1, resta 30s: xr=30000)
+  ws.receiveServerFrame({
+    t: 'campo',
+    mobs: [{ s: 7, n: 'Gastly', nv: 35, sh: 0, x: 1, xr: 30000 }],
+  });
+
+  const latest = emittedStates.at(-1);
+  assert.equal(latest.caidos.length, 1);
+  assert.equal(latest.caidos[0].slot, 7);
+  assert.equal(latest.caidos[0].nome, 'Gastly');
+
+  // Simula DOM vazio no Modo Pocket (#caidos-lista não existe!)
+  const fakeDoc = {
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  const dom = createDomHelpers(fakeDoc, {}, () => latest);
+  dom.randomDelay = () => 0;
+
+  const ctx = {
+    config: {
+      paused: false,
+      capture: {
+        autoCatchEnabled: true,
+        prioritizeExpiring: true,
+        ballPref: 'ultra',
+        shinyGuard: true,
+        shinySound: false,
+        shinyBall: 'best',
+        targetModeEnabled: false,
+        targetSpecies: '',
+      },
+    },
+    state: {
+      alive: true,
+      shinyOnScreen: false,
+      notifiedShinies: new Set(),
+      throwPending: false,
+      throwTimer: null,
+      lastThrowAt: Date.now() - 5000,
+      lastThrownSpecies: '',
+      lastThrownAt: 0,
+      bridgeCaidoTriedAt: new Map(),
+      bridge: {
+        ...latest,
+        ballCatalog: emittedStates.find((s) => s.ballCatalog)?.ballCatalog || [],
+      },
+      stats: { ballsThrown: 0, shiniesSeen: 0, captures: 0 },
+      captureTracker: createCaptureTracker(),
+    },
+    dom,
+    isAlive: () => true,
+    setNote: () => {},
+    pushEvent: () => {},
+    sendBridgeCmd: (payload) => {
+      sandbox.document.dispatchEvent(new sandbox.CustomEvent('__pih_cmd', { detail: JSON.stringify(payload) }));
+    },
+  };
+
+  assert.equal(selectBestBallIdFromBridge(ctx, { isShiny: false, targetLv: 35 }), 4);
+  const scheduled = processBridgeCaidos(ctx);
+  assert.equal(scheduled, true);
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.deepEqual(ws.sent, [{ t: 'ball.throw', ballId: 4, slot: 7 }]);
+  assert.equal(ctx.state.stats.ballsThrown, 1);
+
+  // Quando servidor remove slot 7 em `fora`, caidos fica vazio
+  ws.receiveServerFrame({ t: 'campo', fora: [7] });
+  assert.equal(emittedStates.at(-1).caidos.length, 0);
 });

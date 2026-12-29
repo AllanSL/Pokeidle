@@ -10,6 +10,112 @@ import {
 import { ratePokemonStats, meetsMinRank } from './pokemon-rater.js';
 
 const BALL_KEY_TO_IDX = { poke: 0, great: 1, super: 2, ultra: 3, beast: 4 };
+const CAPTURE_WINDOW_10M_MS = 10 * 60 * 1000;
+const CAPTURE_WINDOW_60M_MS = 60 * 60 * 1000;
+
+export function createCaptureTracker(now = Date.now()) {
+  return {
+    startedAt: now,
+    totalCaptures: 0,
+    ballsThrown: 0,
+    shiniesCaptured: 0,
+    timestamps: [],
+  };
+}
+
+export function recordCaptureEvent(ctx, { source = 'bridge', count = 1, isShiny = false, now = Date.now() } = {}) {
+  const { state } = ctx;
+  if (!state) return false;
+
+  if (source === 'bridge') {
+    state.lastBridgeCaptureAt = now;
+  } else if (source === 'log') {
+    const recentlyBridged = now - (state.lastBridgeCaptureAt || 0) < 2500;
+    state.lastLogCaptureAt = now;
+    if (recentlyBridged) return false;
+  } else if (source === 'panel') {
+    const recentlyHandled =
+      now - (state.lastBridgeCaptureAt || 0) < 2500 ||
+      now - (state.lastLogCaptureAt || 0) < 2500;
+    if (recentlyHandled) return false;
+  }
+
+  const safeCount = Math.max(1, Math.floor(Number(count) || 1));
+  if (state.stats) {
+    state.stats.captures = (state.stats.captures || 0) + safeCount;
+  }
+  if (state.session) {
+    state.session.logCaptures = (state.session.logCaptures || 0) + safeCount;
+  }
+  if (!state.captureTracker) {
+    state.captureTracker = createCaptureTracker(now);
+  }
+
+  const tracker = state.captureTracker;
+  tracker.totalCaptures += safeCount;
+  if (isShiny) tracker.shiniesCaptured += 1;
+
+  for (let i = 0; i < safeCount; i++) {
+    tracker.timestamps.push(now);
+  }
+  const cutoff = now - CAPTURE_WINDOW_60M_MS;
+  if (tracker.timestamps.length > 0 && tracker.timestamps[0] < cutoff) {
+    tracker.timestamps = tracker.timestamps.filter((ts) => ts >= cutoff);
+  }
+  return true;
+}
+
+export function computeCaptureRateMetrics(tracker, now = Date.now()) {
+  if (!tracker) {
+    return {
+      elapsedSec: 0,
+      totalCaptures: 0,
+      shiniesCaptured: 0,
+      capturesPerHour: 0,
+      recentCapturesPerHour: 0,
+      last10mCaptures: 0,
+      last60mCaptures: 0,
+      ballsThrown: 0,
+      catchRatePct: null,
+    };
+  }
+
+  const elapsedSec = Math.max(1, Math.floor((now - tracker.startedAt) / 1000));
+  const totalCaptures = Math.max(0, Number(tracker.totalCaptures) || 0);
+  const capturesPerHour = totalCaptures > 0 ? +(totalCaptures / (elapsedSec / 3600)).toFixed(1) : 0;
+
+  const ts = Array.isArray(tracker.timestamps) ? tracker.timestamps : [];
+  const cutoff10m = now - CAPTURE_WINDOW_10M_MS;
+  const cutoff60m = now - CAPTURE_WINDOW_60M_MS;
+  let last10mCaptures = 0;
+  let last60mCaptures = 0;
+  for (const t of ts) {
+    if (t <= now) {
+      if (t >= cutoff60m) last60mCaptures++;
+      if (t >= cutoff10m) last10mCaptures++;
+    }
+  }
+
+  const recentWindowSec = Math.max(1, Math.min(elapsedSec, 600));
+  const recentCapturesPerHour =
+    last10mCaptures > 0 ? +(last10mCaptures / (recentWindowSec / 3600)).toFixed(1) : 0;
+
+  const ballsThrown = Math.max(0, Number(tracker.ballsThrown) || 0);
+  const catchRatePct =
+    ballsThrown > 0 ? Math.min(100, Math.round((totalCaptures / ballsThrown) * 100)) : null;
+
+  return {
+    elapsedSec,
+    totalCaptures,
+    shiniesCaptured: Math.max(0, Number(tracker.shiniesCaptured) || 0),
+    capturesPerHour,
+    recentCapturesPerHour,
+    last10mCaptures,
+    last60mCaptures,
+    ballsThrown,
+    catchRatePct,
+  };
+}
 
 export function isShinyCaidoButton(btn) {
   if (!btn) return false;
@@ -59,6 +165,31 @@ export function shouldThrowAtCaido(captureCfg, { isShiny, speciesName }) {
   return Boolean(captureCfg.autoCatchEnabled);
 }
 
+export function isPocketModeActive(ctx) {
+  const { state, dom } = ctx || {};
+  if (!dom) return false;
+  const ativo = dom.$(SEL.ativoCard);
+  if (ativo && dom.isVisible(ativo)) return false;
+  if (state?.bridge?.hasState && !state.bridge.noCentro) return true;
+  const docEl = dom.doc?.documentElement;
+  const body = dom.doc?.body;
+  const cls = `${docEl?.className || ''} ${body?.className || ''}`.toLowerCase();
+  if (cls.includes('pocket') || cls.includes('economia') || cls.includes('compact')) return true;
+  const caidos = dom.$(SEL.caidosList);
+  return Boolean(caidos && !dom.isVisible(caidos));
+}
+
+export function isCaptureControlClickable(ctx, el) {
+  const { dom } = ctx || {};
+  if (!el || !dom) return false;
+  if (dom.isInteractable(el)) return true;
+  if (!isPocketModeActive(ctx)) return false;
+  if (!el.isConnected || dom.isInsideHud(el)) return false;
+  if (el.disabled || el.hidden || el.classList?.contains?.('hidden')) return false;
+  if (el.getAttribute?.('aria-disabled') === 'true' || el.getAttribute?.('aria-hidden') === 'true') return false;
+  return true;
+}
+
 function selectBestBallInDom(ctx, targetBtn) {
   const { config, dom } = ctx;
   const isShiny = isShinyCaidoButton(targetBtn);
@@ -76,7 +207,7 @@ function selectBestBallInDom(ctx, targetBtn) {
         break;
       }
     }
-    if (chosenIdx !== -1 && chosenIdx !== currentIdx && dom.isInteractable(inv.chips[chosenIdx])) {
+    if (chosenIdx !== -1 && chosenIdx !== currentIdx && isCaptureControlClickable(ctx, inv.chips[chosenIdx])) {
       inv.chips[chosenIdx].click();
     }
   }
@@ -100,7 +231,7 @@ function selectBestBallInDom(ctx, targetBtn) {
         }
       }
     }
-    if (btnToPick && !btnToPick.classList.contains('on') && dom.isInteractable(btnToPick)) {
+    if (btnToPick && !btnToPick.classList.contains('on') && isCaptureControlClickable(ctx, btnToPick)) {
       btnToPick.click();
     }
   }
@@ -200,7 +331,7 @@ export function processCaidosContainer(ctx, container) {
   const { config, state, dom } = ctx;
   if (!ctx.isAlive() || config.paused || !container) return;
 
-  const allBtns = dom.$$(SEL.caidoBtn, container).filter(dom.isInteractable);
+  const allBtns = dom.$$(SEL.caidoBtn, container).filter((btn) => isCaptureControlClickable(ctx, btn));
   const shinyBtns = allBtns.filter(isShinyCaidoButton);
 
   if (shinyBtns.length > 0) {
@@ -262,7 +393,7 @@ export function processCaidosContainer(ctx, container) {
     state.throwTimer = null;
     state.throwPending = false;
     if (!ctx.isAlive() || config.paused) return;
-    if (!dom.isInteractable(nextBtn)) return;
+    if (!isCaptureControlClickable(ctx, nextBtn)) return;
 
     selectBestBallInDom(ctx, nextBtn);
     const species = getCaidoSpeciesName(nextBtn);
@@ -273,6 +404,9 @@ export function processCaidosContainer(ctx, container) {
 
     nextBtn.click();
     state.stats.ballsThrown++;
+    if (state.captureTracker) {
+      state.captureTracker.ballsThrown++;
+    }
 
     if (state.observedCaidosNode) {
       processCaidosContainer(ctx, state.observedCaidosNode);
@@ -293,8 +427,7 @@ export function onCombatLogMutation(ctx, node) {
       state.session.logGold += parsed.gold;
     }
   } else if (parsed.kind === 'capture') {
-    state.stats.captures++;
-    state.lastLogCaptureAt = Date.now();
+    recordCaptureEvent(ctx, { source: 'log', count: 1, isShiny: Boolean(parsed.isShiny) });
     const capturedSpecies = parsed.species || state.lastThrownSpecies || '';
     if (parsed.isShiny) {
       ctx.pushEvent('shiny', `✨ SHINY CAPTURADO: ${capturedSpecies || 'Pokémon'}!`);
@@ -303,6 +436,161 @@ export function onCombatLogMutation(ctx, node) {
       void handleTargetCaptured(ctx, capturedSpecies);
     }
   }
+}
+
+export function selectBestBallIdFromBridge(ctx, { isShiny = false, targetLv = 1 } = {}) {
+  const { config, state, dom } = ctx;
+  const order = resolveBallOrder(config.capture, { isShiny, targetLv });
+  const balls = state?.bridge?.balls || {};
+  const catalog = Array.isArray(state?.bridge?.ballCatalog) ? state.bridge.ballCatalog : [];
+
+  const idxToBallId = new Map();
+  for (const entry of catalog) {
+    if (!entry || entry.id == null) continue;
+    const normName = normalizeText(entry.nome || '');
+    const matched = BALL_MATCHERS.find((m) => normName.includes(m.token) || normName.includes(m.key));
+    if (matched) idxToBallId.set(matched.idx, Number(entry.id));
+  }
+  for (const m of BALL_MATCHERS) {
+    if (!idxToBallId.has(m.idx)) idxToBallId.set(m.idx, m.idx + 1);
+  }
+
+  const hasBridgeCounts = Object.keys(balls).length > 0;
+  if (hasBridgeCounts) {
+    for (const idx of order) {
+      const id = idxToBallId.get(idx);
+      const qty = Number(balls[id] ?? balls[String(id)] ?? 0);
+      if (id != null && qty > 0) return id;
+    }
+    return null;
+  }
+
+  const inv = dom?.getBallInventory?.();
+  if (inv && Array.isArray(inv.counts)) {
+    for (const idx of order) {
+      if ((inv.counts[idx] || 0) > 0) return idxToBallId.get(idx) ?? idx + 1;
+    }
+    if (inv.total !== null && inv.total <= 0) return null;
+  }
+
+  return idxToBallId.get(order[0]) ?? 1;
+}
+
+export function processBridgeCaidos(ctx) {
+  const { config, state, dom } = ctx;
+  if (!ctx.isAlive() || config.paused) return false;
+  if (!state.bridge?.socketReady) return false;
+
+  // Se há botões de caído visíveis no DOM normal, deixa o fluxo DOM agir para evitar arremesso duplo
+  const caidosNode = dom.$(SEL.caidosList);
+  if (caidosNode) {
+    const visibleDomBtns = dom.$$(SEL.caidoBtn, caidosNode).filter(dom.isInteractable);
+    if (visibleDomBtns.length > 0) return false;
+  }
+
+  const now = Date.now();
+  const rawCaidos = Array.isArray(state.bridge.caidos) ? state.bridge.caidos : [];
+  const activeCaidos = rawCaidos.filter((c) => c && c.slot != null && (c.expiraEm || 0) > now);
+  if (activeCaidos.length === 0) {
+    if (!caidosNode || !dom.isVisible(caidosNode)) {
+      state.shinyOnScreen = false;
+    }
+    return false;
+  }
+
+  const shinyCaidos = activeCaidos.filter((c) => Boolean(c.shiny));
+  if (shinyCaidos.length > 0) {
+    state.shinyOnScreen = true;
+    for (const c of shinyCaidos) {
+      const slotKey = `ws:${c.slot}`;
+      if (!state.notifiedShinies.has(slotKey)) {
+        state.notifiedShinies.add(slotKey);
+        state.stats.shiniesSeen++;
+        if (config.capture.shinySound) dom.playTone(1245, 0.25);
+        const who = c.nome || 'Pokémon';
+        ctx.pushEvent('shiny', `✨ SHINY EM CAMPO (Pocket): ${who}!`);
+        ctx.setNote(`✨ SHINY DETECTADO: ${who}!`);
+      }
+    }
+  } else {
+    state.shinyOnScreen = false;
+  }
+
+  const eligible = activeCaidos.filter((c) =>
+    shouldThrowAtCaido(config.capture, {
+      isShiny: Boolean(c.shiny),
+      speciesName: c.nome || '',
+    })
+  );
+
+  if (eligible.length === 0 || state.throwPending) return false;
+  if (dom.getVisibleModal() && !(config.capture.shinyGuard && shinyCaidos.length > 0)) return false;
+
+  const shiniesFirst = eligible.filter((c) => Boolean(c.shiny));
+  const normals = eligible.filter((c) => !c.shiny);
+  const orderedNormals = config.capture.prioritizeExpiring
+    ? [...normals].sort((a, b) => (a.expiraEm || 0) - (b.expiraEm || 0))
+    : normals;
+  const ordered = [...shiniesFirst, ...orderedNormals];
+
+  if (!state.bridgeCaidoTriedAt) state.bridgeCaidoTriedAt = new Map();
+  const nextCaido = ordered.find((c) => {
+    const lastTry = state.bridgeCaidoTriedAt.get(String(c.slot)) || 0;
+    const retryMs = c.shiny ? 1350 : 4200;
+    return now - lastTry >= retryMs;
+  });
+
+  if (!nextCaido) return false;
+
+  const ballId = selectBestBallIdFromBridge(ctx, {
+    isShiny: Boolean(nextCaido.shiny),
+    targetLv: nextCaido.level || dom.getCurrentHunt()?.targetLevel || 1,
+  });
+  if (ballId == null) {
+    ctx.setNote('Sem Pokébolas no estoque!');
+    return false;
+  }
+
+  const waitMs = Math.max(0, 1150 - (now - (state.lastThrowAt || 0))) + dom.randomDelay(70, 160);
+  state.throwPending = true;
+
+  state.throwTimer = setTimeout(() => {
+    state.throwTimer = null;
+    state.throwPending = false;
+    if (!ctx.isAlive() || config.paused || !state.bridge?.socketReady) return;
+
+    const currentStillAlive = (state.bridge.caidos || []).some(
+      (c) => c && String(c.slot) === String(nextCaido.slot) && (c.expiraEm || 0) > Date.now()
+    );
+    if (!currentStillAlive) return;
+
+    const chosenBallId = selectBestBallIdFromBridge(ctx, {
+      isShiny: Boolean(nextCaido.shiny),
+      targetLv: nextCaido.level || dom.getCurrentHunt()?.targetLevel || 1,
+    });
+    if (chosenBallId == null) {
+      ctx.setNote('Sem Pokébolas no estoque!');
+      return;
+    }
+
+    const thrownNow = Date.now();
+    state.bridgeCaidoTriedAt.set(String(nextCaido.slot), thrownNow);
+    state.lastThrowAt = thrownNow;
+    state.lastThrownSpecies = nextCaido.nome || '';
+    state.lastThrownAt = thrownNow;
+
+    ctx.sendBridgeCmd({ cmd: 'ball.throw', ballId: chosenBallId, slot: nextCaido.slot });
+    state.stats.ballsThrown++;
+    if (state.captureTracker) {
+      state.captureTracker.ballsThrown++;
+    }
+
+    if ((state.bridge.caidos || []).length > 1) {
+      processBridgeCaidos(ctx);
+    }
+  }, waitMs);
+
+  return true;
 }
 
 export function ensureCaptureObservers(ctx) {
@@ -322,6 +610,9 @@ export function ensureCaptureObservers(ctx) {
   }
   if (state.observedCaidosNode && !config.paused) {
     processCaidosContainer(ctx, state.observedCaidosNode);
+  }
+  if (!config.paused) {
+    processBridgeCaidos(ctx);
   }
 
   const logNode = dom.$(SEL.hudLog);
@@ -344,11 +635,8 @@ export function ensureCaptureObservers(ctx) {
   if (snap) {
     if (state.lastPanelCaptures !== null && snap.capturas > state.lastPanelCaptures) {
       const delta = snap.capturas - state.lastPanelCaptures;
-      const recentHandled =
-        Date.now() - (state.lastLogCaptureAt || 0) < 2500 ||
-        Date.now() - (state.lastBridgeCaptureAt || 0) < 2500;
-      if (!recentHandled) {
-        state.stats.captures += delta;
+      const recorded = recordCaptureEvent(ctx, { source: 'panel', count: delta });
+      if (recorded) {
         if (
           config.capture.targetModeEnabled &&
           state.lastThrownSpecies &&

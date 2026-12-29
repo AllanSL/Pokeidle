@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokeIdle Companion — Grind & QoL
 // @namespace    https://pokeidle.io/
-// @version      1.16.5
+// @version      1.17.1
 // @description  Cura automática no Centro Pokémon, retorno à hunt, otimizador de XP, captura por alvo e treino de equipe para pokeidle.io
 // @match        https://pokeidle.io/app*
 // @match        https://www.pokeidle.io/app*
@@ -177,6 +177,9 @@
     huntsLiberadas: [],
     lockedIds: new Set(),
     pokemons: new Map(),
+    balls: {},
+    ballCatalog: [],
+    fieldMobs: new Map(),
   };
 
   const isGameWsUrl = (rawUrl) => {
@@ -262,6 +265,27 @@
     return out;
   };
 
+  const getActiveCaidos = (now = Date.now()) => {
+    const out = [];
+    for (const [slot, mob] of gameState.fieldMobs.entries()) {
+      if (!mob || !mob.morto || mob.chefeTorre) continue;
+      const resta = (mob.expiraEm || 0) - now;
+      if (resta <= 0) {
+        gameState.fieldMobs.delete(slot);
+        continue;
+      }
+      out.push({
+        slot: mob.slot,
+        nome: mob.nome || '',
+        level: Number(mob.level) || 1,
+        shiny: Boolean(mob.shiny),
+        expiraEm: mob.expiraEm,
+        resta,
+      });
+    }
+    return out.sort((a, b) => a.resta - b.resta);
+  };
+
   const emitState = (includeHunts = false) => {
     const hpInfo = computeTeamHpSummary();
     const { teamDetails, collectionDetails, boxBestBySpecies, boxSameSpeciesCandidates } = buildTeamAndBoxBest();
@@ -284,10 +308,15 @@
       collectionDetails,
       boxBestBySpecies,
       boxSameSpeciesCandidates,
+      balls: { ...gameState.balls },
+      caidos: getActiveCaidos(),
       queue: getQueueSnapshot(),
     };
     if (includeHunts && huntsCatalog.length > 0) {
       payload.hunts = huntsCatalog;
+    }
+    if (includeHunts && gameState.ballCatalog.length > 0) {
+      payload.ballCatalog = gameState.ballCatalog;
     }
     if (includeHunts || pokemonsMetaDirty) {
       payload.pokemonMeta = buildAllPokemonMeta();
@@ -708,6 +737,9 @@
     if (Array.isArray(patch.automation?.pokemonTravado)) {
       gameState.lockedIds = new Set(patch.automation.pokemonTravado.map(String));
     }
+    if (patch.balls && typeof patch.balls === 'object') {
+      gameState.balls = { ...gameState.balls, ...patch.balls };
+    }
 
     if (Array.isArray(patch.pokemons)) {
       gameState.pokemons = new Map();
@@ -732,7 +764,45 @@
     }
   };
 
-  const TYPE_RE = /"t"\s*:\s*"(welcome|estado|batalha|erro)"/;
+  const TYPE_RE = /"t"\s*:\s*"(welcome|estado|batalha|erro|campo\.init|campo)"/;
+
+  const applyFieldMobsDelta = (msg, reset = false) => {
+    const now = Date.now();
+    if (reset) {
+      gameState.fieldMobs.clear();
+    }
+    let caidosChanged = reset;
+    if (Array.isArray(msg.mobs)) {
+      for (const b of msg.mobs) {
+        if (!b || b.s == null) continue;
+        const slot = b.s;
+        let mob = gameState.fieldMobs.get(slot);
+        if (!mob) {
+          mob = { slot, nome: '', level: 1, shiny: false, chefeTorre: false, morto: false, expiraEm: 0 };
+          gameState.fieldMobs.set(slot, mob);
+        }
+        const wasDead = mob.morto;
+        if (b.n !== undefined) mob.nome = String(b.n);
+        if (b.nv !== undefined) mob.level = Number(b.nv) || mob.level;
+        if (b.sh !== undefined) mob.shiny = Boolean(b.sh);
+        if (b.ch !== undefined) mob.chefeTorre = Boolean(b.ch);
+        if (b.x !== undefined) mob.morto = Boolean(b.x);
+        if (b.xr !== undefined) mob.expiraEm = now + (Number(b.xr) || 0);
+        if (mob.morto && (!wasDead || b.xr !== undefined)) {
+          if (!mob.expiraEm) mob.expiraEm = now + 30_000;
+          caidosChanged = true;
+        }
+      }
+    }
+    if (Array.isArray(msg.fora)) {
+      for (const slot of msg.fora) {
+        const prev = gameState.fieldMobs.get(slot);
+        if (prev?.morto) caidosChanged = true;
+        gameState.fieldMobs.delete(slot);
+      }
+    }
+    return caidosChanged;
+  };
 
   const handleMessage = (raw) => {
     if (typeof raw !== 'string' || raw.charCodeAt(0) !== 123) return;
@@ -747,6 +817,11 @@
     }
 
     if (msg.t === 'welcome') {
+      if (Array.isArray(msg.catalogoBolas)) {
+        gameState.ballCatalog = msg.catalogoBolas
+          .filter((b) => b && b.id != null)
+          .map((b) => ({ id: Number(b.id), nome: String(b.nome || '') }));
+      }
       if (Array.isArray(msg.hunts)) {
         huntsCatalog = msg.hunts
           .filter((h) => h && h.slug)
@@ -773,6 +848,19 @@
       mergeEstado(msg.estado || {}, false);
       emitState(false);
       if (queue) stepQueue();
+      return;
+    }
+
+    if (msg.t === 'campo.init') {
+      applyFieldMobsDelta(msg, true);
+      emitState(false);
+      return;
+    }
+
+    if (msg.t === 'campo') {
+      if (applyFieldMobsDelta(msg, false)) {
+        emitState(false);
+      }
       return;
     }
 
@@ -926,6 +1014,11 @@
       const para = String(req.para || 'depot');
       const ok = sendToGameWs({ t: 'colecao.mover', pokemonId: req.pokemonId, para });
       emitToContent('__pih_cmd_ack', { cmd: 'colecao.mover', pokemonId: req.pokemonId, para, ok });
+    } else if (req.cmd === 'ball.throw' && req.ballId != null && req.slot != null) {
+      const ballId = Number(req.ballId);
+      const slot = Number(req.slot);
+      const ok = sendToGameWs({ t: 'ball.throw', ballId, slot });
+      emitToContent('__pih_cmd_ack', { cmd: 'ball.throw', ballId, slot, ok });
     }
   });
 })();
@@ -933,25 +1026,21 @@
 
 window.addEventListener('DOMContentLoaded', () => {
 /**
- * PokeIdle Companion — Grind & QoL v1.16.5
+ * PokeIdle Companion — Grind & QoL v1.17.1
  * Gerado automaticamente por src/build.mjs
  */
 (() => {
   'use strict';
 
 // --- src/core/constants.js ---
-const VERSION = '1.0.0';
-const HUD_HOST_ID = 'pih-companion-root';
-const ECO_STYLE_ID = 'pih-companion-eco-style';
-const STORAGE_KEYS = {
+const VERSION = '1.17.1';const HUD_HOST_ID = 'pih-companion-root';const ECO_STYLE_ID = 'pih-companion-eco-style';const STORAGE_KEYS = {
   CONFIG: 'pih_companion_config_v1',
   LAST_HUNT: 'pih_companion_last_hunt_v1',
   BENCHMARKS: 'pih_companion_benchmarks_v1',
   PASS_NEXT: 'pih_companion_pass_next_v1',
   PREY_DAY: 'pih_companion_prey_day_v1',
   QUEUE: 'pih_companion_hunt_queue_v1',
-};
-const SEL = {
+};const SEL = {
   // Cabeçalho do Treinador
   trLevel: '#tr-level',
   trGold: '#tr-gold',
@@ -1021,8 +1110,7 @@ const SEL = {
   preySpinBtn: 'button.pry-girar',
   preyChooseBox: '.pry-quad-pokemon.escolhivel',
   preyPokeCells: '.pry-c-pk[data-pk]:not(.vazio)',
-};
-const SEASONAL_DAYS = {
+};const SEASONAL_DAYS = {
   'dia de ceu limpo': 'NORMAL',
   'dia escaldante': 'FIRE',
   'dia chuvoso': 'WATER',
@@ -1041,8 +1129,7 @@ const SEASONAL_DAYS = {
   'noite eterna': 'DARK',
   'dia da forja': 'STEEL',
   'dia encantado': 'FAIRY',
-};
-const TYPE_ALIASES = {
+};const TYPE_ALIASES = {
   normal: 'NORMAL',
   fire: 'FIRE', fogo: 'FIRE',
   water: 'WATER', agua: 'WATER',
@@ -1061,8 +1148,7 @@ const TYPE_ALIASES = {
   dark: 'DARK', sombrio: 'DARK', noturno: 'DARK',
   steel: 'STEEL', aco: 'STEEL', metal: 'STEEL',
   fairy: 'FAIRY', fada: 'FAIRY',
-};
-const TYPE_LABELS_PT = {
+};const TYPE_LABELS_PT = {
   NORMAL: 'Normal',
   FIRE: 'Fogo',
   WATER: 'Água',
@@ -1081,8 +1167,7 @@ const TYPE_LABELS_PT = {
   DARK: 'Sombrio',
   STEEL: 'Aço',
   FAIRY: 'Fada',
-};
-const TYPE_CHART = {
+};const TYPE_CHART = {
   NORMAL:   { ROCK: 0.5, GHOST: 0, STEEL: 0.5 },
   FIRE:     { FIRE: 0.5, WATER: 0.5, GRASS: 2, ICE: 2, BUG: 2, ROCK: 0.5, DRAGON: 0.5, STEEL: 2 },
   WATER:    { FIRE: 2, WATER: 0.5, GRASS: 0.5, GROUND: 2, ROCK: 2, DRAGON: 0.5 },
@@ -1101,17 +1186,13 @@ const TYPE_CHART = {
   DARK:     { FIGHTING: 0.5, PSYCHIC: 2, GHOST: 2, DARK: 0.5, FAIRY: 0.5 },
   STEEL:    { FIRE: 0.5, WATER: 0.5, ELECTRIC: 0.5, ICE: 2, ROCK: 2, STEEL: 0.5, FAIRY: 2 },
   FAIRY:    { FIRE: 0.5, FIGHTING: 2, POISON: 0.5, DRAGON: 2, DARK: 2, STEEL: 0.5 },
-};
-const HUNT_AMP = { 0: 0, 0.25: 0.167, 0.5: 0.333, 1: 1, 2: 2.5, 4: 5.5 };
-const VALID_TYPES = new Set(Object.keys(TYPE_CHART));
-const BALL_MATCHERS = [
+};const HUNT_AMP = { 0: 0, 0.25: 0.167, 0.5: 0.333, 1: 1, 2: 2.5, 4: 5.5 };const VALID_TYPES = new Set(Object.keys(TYPE_CHART));const BALL_MATCHERS = [
   { idx: 0, key: 'poke', label: 'Poke Ball', token: 'poke ball', img: 'ball-poke' },
   { idx: 1, key: 'great', label: 'Great Ball', token: 'great ball', img: 'ball-great' },
   { idx: 2, key: 'super', label: 'Super Ball', token: 'super ball', img: 'ball-super' },
   { idx: 3, key: 'ultra', label: 'Ultra Ball', token: 'ultra ball', img: 'ball-ultra' },
   { idx: 4, key: 'beast', label: 'Beast Ball', token: 'beast ball', img: 'ball-beast' },
-];
-const DEFAULT_CONFIG = {
+];const DEFAULT_CONFIG = {
   paused: false,
   hud: {
     tab: 'grind',
@@ -1181,39 +1262,33 @@ const normalizeText = (str) =>
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
     .replace(/\s+/g, ' ')
-    .trim();
-const cleanSpeciesKey = (str) =>
+    .trim();const cleanSpeciesKey = (str) =>
   normalizeText(str)
     .replace(/\b(shiny|selvagem|wild)\b/g, '')
     .replace(/[^a-z0-9♀♂-]/g, '')
-    .trim();
-const parseNumber = (text) => {
+    .trim();const parseNumber = (text) => {
   const digits = String(text ?? '').replace(/\D/g, '');
   if (!digits) return null;
   const n = parseInt(digits, 10);
   return Number.isNaN(n) ? null : n;
-};
-const parseSignedNumber = (text) => {
+};const parseSignedNumber = (text) => {
   const raw = String(text ?? '').trim();
   const neg = raw.startsWith('-') || raw.startsWith('−');
   const n = parseNumber(raw);
   if (n === null) return null;
   return neg ? -n : n;
-};
-const parseLevel = (text) => {
+};const parseLevel = (text) => {
   const raw = String(text ?? '');
   const m = raw.match(/(?:\bnv|\blvl?|\bn[ií]vel|\blevel)\.?\s*(\d+)/i) || raw.match(/\b(\d+)\b/);
   if (!m) return null;
   const n = parseInt(m[1] ?? m[0], 10);
   return Number.isNaN(n) ? null : n;
-};
-const canonicalizeType = (raw) => {
+};const canonicalizeType = (raw) => {
   const clean = normalizeText(raw);
   if (TYPE_ALIASES[clean]) return TYPE_ALIASES[clean];
   const up = clean.toUpperCase();
   return VALID_TYPES.has(up) ? up : null;
-};
-const getTypeMultiplier = (attackerTypes, defenderTypes) => {
+};const getTypeMultiplier = (attackerTypes, defenderTypes) => {
   if (!Array.isArray(attackerTypes) || !Array.isArray(defenderTypes) || !attackerTypes.length || !defenderTypes.length) {
     return 1;
   }
@@ -1233,8 +1308,7 @@ const getTypeMultiplier = (attackerTypes, defenderTypes) => {
     if (amp > best) best = amp;
   }
   return best || 1;
-};
-const xpBaseByLevel = (level) => {
+};const xpBaseByLevel = (level) => {
   const lv = Math.max(1, Number(level) || 1);
   const anchor = 150;
   const xpAnchor = 0.6 * anchor * anchor;
@@ -1245,8 +1319,7 @@ const xpBaseByLevel = (level) => {
 
 /**
  * Extrai o nome limpo da espécie de um botão de caído ("✨ Pikachu Nv 9 4s" -> "Pikachu").
- */
-const extractSpeciesFromCaidoText = (rawText) => {
+ */const extractSpeciesFromCaidoText = (rawText) => {
   const txt = String(rawText ?? '')
     .replace(/✨|★|⭐/g, ' ')
     .replace(/\bshiny\b/gi, ' ')
@@ -1260,8 +1333,7 @@ const extractSpeciesFromCaidoText = (rawText) => {
 
 /**
  * Converte string de alvos ("Abra, Pikachu; Eevee") em lista normalizada.
- */
-const parseTargetSpeciesList = (rawInput) =>
+ */const parseTargetSpeciesList = (rawInput) =>
   String(rawInput ?? '')
     .split(/[,;\n|]+/)
     .map((s) => s.trim())
@@ -1269,8 +1341,7 @@ const parseTargetSpeciesList = (rawInput) =>
 
 /**
  * Verifica se o nome de uma espécie bate com algum alvo configurado pelo usuário.
- */
-const matchesTargetSpecies = (speciesName, targetInput) => {
+ */const matchesTargetSpecies = (speciesName, targetInput) => {
   const candidate = cleanSpeciesKey(speciesName);
   if (!candidate) return false;
   const list = Array.isArray(targetInput) ? targetInput : parseTargetSpeciesList(targetInput);
@@ -1286,8 +1357,7 @@ const matchesTargetSpecies = (speciesName, targetInput) => {
  * Exemplos reais do jogo:
  * - "Rattata derrotado! +1.250 xp pokémon +300 ouro"
  * - "Pidgey foi Capturado" / "✨ Abra foi capturado!" / "Capturado: Chimchar (Nv 20)"
- */
-const parseCombatLogEntry = (rawText) => {
+ */const parseCombatLogEntry = (rawText) => {
   if (typeof rawText !== 'string' || !rawText.trim()) return null;
   const text = rawText.replace(/\s+/g, ' ').trim();
   const norm = normalizeText(text);
@@ -1321,8 +1391,7 @@ const parseCombatLogEntry = (rawText) => {
   }
 
   return null;
-};
-const parseManualQueue = (rawText) => {
+};const parseManualQueue = (rawText) => {
   const seen = new Set();
   const out = [];
   String(rawText || '')
@@ -1345,16 +1414,27 @@ const parseManualQueue = (rawText) => {
       out.push({ name, level });
     });
   return out;
-};
-const formatCompactPt = (num) => {
+};const formatCompactPt = (num) => {
   const n = Number(num);
   if (!Number.isFinite(n)) return '—';
   const abs = Math.abs(n);
   if (abs >= 1_000_000) return `${(n / 1_000_000).toLocaleString('pt-BR', { maximumFractionDigits: 1 })} mi`;
   if (abs >= 10_000) return `${(n / 1_000).toLocaleString('pt-BR', { maximumFractionDigits: 1 })} mil`;
   return Math.round(n).toLocaleString('pt-BR');
-};
-const escapeHtml = (str) =>
+};const formatRatePerHour = (rate) => {
+  const n = Number(rate);
+  if (!Number.isFinite(n) || n <= 0) return '—';
+  if (n >= 10) return `${Math.round(n).toLocaleString('pt-BR')}/h`;
+  return `${Number(n.toFixed(1)).toLocaleString('pt-BR', { maximumFractionDigits: 1 })}/h`;
+};const formatDurationShort = (sec) => {
+  const total = Math.max(0, Math.floor(Number(sec) || 0));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m`;
+  if (m > 0) return `${m}m ${String(s).padStart(2, '0')}s`;
+  return `${s}s`;
+};const escapeHtml = (str) =>
   String(str ?? '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
@@ -1377,8 +1457,7 @@ function deepMerge(defaults, saved) {
     }
   }
   return out;
-}
-function createStorage(win = globalThis.window) {
+}function createStorage(win = globalThis.window) {
   const ls = win?.localStorage;
 
   const getRaw = (key) => {
@@ -1912,23 +1991,19 @@ const computeMaxSafeLevel = (trainerLv, pokeLv, margin = 2) => {
   const t = Number.isFinite(trainerLv) ? trainerLv : p;
   const m = Number.isFinite(margin) ? margin : 0;
   return Math.max(1, Math.min(t, p + m));
-};
-const getMarkerSignature = (btn, regionName) => {
+};const getMarkerSignature = (btn, regionName) => {
   const left = btn.style?.left || '';
   const top = btn.style?.top || '';
   const title = btn.getAttribute?.('title') || btn.getAttribute?.('aria-label') || '';
   const level = parseLevel(btn.textContent) ?? 0;
   return `${regionName}::${level}::${left},${top}::${title}`;
-};
-const isTravelConfirmText = (txt) => {
+};const isTravelConfirmText = (txt) => {
   const t = normalizeText(txt);
   return t === 'ir' || t.includes('viajar') || t.includes('cacar') || t.includes('entrar');
-};
-const isMapModalOpen = (dom) => {
+};const isMapModalOpen = (dom) => {
   const modal = dom.getVisibleModal();
   return Boolean(modal && dom.$(SEL.mapBar, modal));
-};
-function findMapOpenButton(dom) {
+};function findMapOpenButton(dom) {
   const byId = dom.$('#btn-mapa');
   if (byId && dom.isInteractable(byId)) return byId;
   return (
@@ -1936,8 +2011,7 @@ function findMapOpenButton(dom) {
     dom.findMenuButtonByImg('mapa') ||
     dom.findClickableByText('Mapa')
   );
-}
-async function openMapModal(ctx) {
+}async function openMapModal(ctx) {
   const { dom, isAlive } = ctx;
   if (isMapModalOpen(dom)) return dom.getVisibleModal();
   if (dom.getVisibleModal()) await dom.closeActiveModal();
@@ -1949,16 +2023,14 @@ async function openMapModal(ctx) {
   const modal = await dom.waitFor(() => (isMapModalOpen(dom) ? dom.getVisibleModal() : null), 3600, 90, isAlive);
   if (modal) await dom.sleep(dom.randomDelay(200, 320));
   return modal;
-}
-async function ensureMapViewMode(dom, modal, modeLabel = 'MAPA') {
+}async function ensureMapViewMode(dom, modal, modeLabel = 'MAPA') {
   const btns = dom.$$(SEL.mapViewModeBtns, modal);
   const target = btns.find((b) => normalizeText(b.textContent) === normalizeText(modeLabel));
   if (target && !target.classList.contains('on') && dom.isInteractable(target)) {
     target.click();
     await dom.sleep(dom.randomDelay(180, 280));
   }
-}
-async function applyMapFilters(
+}async function applyMapFilters(
   ctx,
   modal,
   { pokemonTypes = [], useTypeAdvantage = false, onlyUnlocked = true, pokedexFilter = null } = {}
@@ -2051,8 +2123,7 @@ async function applyMapFilters(
       }
     }
   }
-}
-async function collectMapCandidates(
+}async function collectMapCandidates(
   ctx,
   modal,
   { poke = null, maxLevelOverride = null, useTypeAdvantage = false, pokedexFilter = null, ascending = false } = {}
@@ -2101,8 +2172,7 @@ async function collectMapCandidates(
 
   candidates.sort((a, b) => (ascending ? a.areaLevel - b.areaLevel : b.areaLevel - a.areaLevel));
   return candidates;
-}
-async function travelToCandidate(ctx, meta) {
+}async function travelToCandidate(ctx, meta) {
   const { config, state, dom, isAlive } = ctx;
   if (!meta) return false;
   if (config.capture.shinyGuard && state.shinyOnScreen) return false;
@@ -2207,11 +2277,9 @@ let speciesMapByName = new Map();
 /**
  * Carrega o catálogo estático de espécies do próprio domínio do jogo (/assets/creatures.json)
  * apenas 1 vez por sessão para obter os tipos reais (type1/type2) de cada Pokémon das hunts.
- */
-function getSpeciesCatalogSize() {
+ */function getSpeciesCatalogSize() {
   return speciesMapById.size;
-}
-async function loadSpeciesTypeCatalog(fetchFn = globalThis.fetch) {
+}async function loadSpeciesTypeCatalog(fetchFn = globalThis.fetch) {
   if (speciesMapById.size > 0) {
     return { byId: speciesMapById, byName: speciesMapByName };
   }
@@ -2266,8 +2334,7 @@ async function loadSpeciesTypeCatalog(fetchFn = globalThis.fetch) {
 /**
  * Calcula o multiplicador de ataque oficial do pokeidle.io (HUNT_AMP: 0, 0.167, 0.333, 1, 2.5, 5.5)
  * considerando o melhor tipo ofensivo do atacante contra os tipos do defensor.
- */
-function calcMatchupAmp(attackerTypes, defenderTypes) {
+ */function calcMatchupAmp(attackerTypes, defenderTypes) {
   const atks = (attackerTypes || []).map(canonicalizeType).filter(Boolean);
   const defs = (defenderTypes || []).map(canonicalizeType).filter(Boolean);
   if (atks.length === 0 || defs.length === 0) return 1;
@@ -2291,8 +2358,7 @@ function calcMatchupAmp(attackerTypes, defenderTypes) {
  * - offMult: média ponderada do multiplicador de dano que o seu Pokémon causa nos selvagens da hunt
  * - defMult: média ponderada do dano que os selvagens causam no seu Pokémon
  * - score: pontuação combinando XP base do nível × velocidade de abate (offMult) ÷ risco defensivo (defMult)
- */
-function evaluateHuntForPokemon(
+ */function evaluateHuntForPokemon(
   hunt,
   poke,
   { byId = speciesMapById, byName = speciesMapByName, focusMode = 'xp', preferTypeAdvantage = true } = {}
@@ -2371,8 +2437,7 @@ function evaluateHuntForPokemon(
 
 /**
  * Ranqueia todas as hunts liberadas para o Pokémon ativo (da melhor para a pior).
- */
-function rankHuntsForPokemon(
+ */function rankHuntsForPokemon(
   hunts,
   poke,
   {
@@ -2411,8 +2476,7 @@ function rankHuntsForPokemon(
 /**
  * Lista todas as espécies disponíveis nas hunts liberadas, ordenadas alfabeticamente,
  * associando cada espécie à melhor rota liberada onde ela aparece (maior peso de spawn).
- */
-function listCatchableTargetSpecies(hunts, { trainerLevel = 1, unlockedSlugs = [] } = {}) {
+ */function listCatchableTargetSpecies(hunts, { trainerLevel = 1, unlockedSlugs = [] } = {}) {
   const list = Array.isArray(hunts) ? hunts : [];
   const safeTrainerLv = Math.max(1, Number(trainerLevel) || 1);
   const bySpecies = new Map();
@@ -2458,8 +2522,7 @@ function listCatchableTargetSpecies(hunts, { trainerLevel = 1, unlockedSlugs = [
 
 /**
  * Encontra a melhor hunt liberada onde uma espécie-alvo aparece.
- */
-function findHuntForTargetSpecies(
+ */function findHuntForTargetSpecies(
   targetSpecies,
   hunts,
   { trainerLevel = 1, unlockedSlugs = [] } = {}
@@ -2473,9 +2536,7 @@ function findHuntForTargetSpecies(
 }
 
 // --- src/modules/pokemon-rater.js ---
-const MAX_TOTAL_IV = 186; // 6 stats × 31
-const RANK_ORDER = ['D', 'C', 'B', 'A', 'S', 'S+'];
-function meetsMinRank(actualRank, minRank) {
+const MAX_TOTAL_IV = 186; // 6 stats × 31const RANK_ORDER = ['D', 'C', 'B', 'A', 'S', 'S+'];function meetsMinRank(actualRank, minRank) {
   if (!minRank || minRank === 'any') return true;
   const aIdx = RANK_ORDER.indexOf(actualRank);
   const mIdx = RANK_ORDER.indexOf(minRank);
@@ -2486,8 +2547,7 @@ function meetsMinRank(actualRank, minRank) {
 
 /**
  * Extrai a soma total de IVs (0..186) e os 6 IVs individuais quando disponíveis.
- */
-function extractIvSummary(pk) {
+ */function extractIvSummary(pk) {
   if (!pk || typeof pk !== 'object') {
     return { total: null, pct: null, breakdown: null };
   }
@@ -2518,8 +2578,7 @@ function extractIvSummary(pk) {
 /**
  * Calcula uma pontuação composta (0..100) e um Rank (S+, S, A, B, C, D) para o Pokémon.
  * Usa a Nota oficial do jogo (`nota`) quando disponível, combinada com IV% (0..186), Qualidade (Q) e Potência (P).
- */
-function ratePokemonStats(pk) {
+ */function ratePokemonStats(pk) {
   if (!pk || typeof pk !== 'object') return null;
 
   const { total: ivTotal, pct: ivPct, breakdown } = extractIvSummary(pk);
@@ -2601,8 +2660,7 @@ function ratePokemonStats(pk) {
 /**
  * Compara um Pokémon do time com o melhor exemplar da mesma espécie guardado no Box.
  * Retorna mensagem de alerta se houver um exemplar claramente superior no Box.
- */
-function compareWithBoxBest(teamPk, boxBest) {
+ */function compareWithBoxBest(teamPk, boxBest) {
   if (!teamPk || !boxBest || String(teamPk.id) === String(boxBest.id)) return null;
   const cur = ratePokemonStats(teamPk);
   const best = ratePokemonStats(boxBest);
@@ -2631,8 +2689,7 @@ function compareWithBoxBest(teamPk, boxBest) {
 
 /**
  * Compara dois Pokémon lado a lado (Nota, Rank, IV Total, 6 IVs individuais, Potência, Qualidade e Nível).
- */
-function compareTwoPokemons(pkA, pkB) {
+ */function compareTwoPokemons(pkA, pkB) {
   if (!pkA || !pkB) return null;
   const rA = ratePokemonStats(pkA);
   const rB = ratePokemonStats(pkB);
@@ -2719,8 +2776,7 @@ function compareTwoPokemons(pkA, pkB) {
 /**
  * Gera um diagnóstico claro em português explicando POR QUE um Pokémon é bom ou fraco
  * (destacando Potência, Qualidade, IVs e melhores/piores atributos individuais).
- */
-function diagnosePokemon(pk) {
+ */function diagnosePokemon(pk) {
   const rated = ratePokemonStats(pk);
   const reasons = [];
 
@@ -2801,8 +2857,7 @@ function shouldRetreatToSaferRoute(wipeTimestamps, nowMs, maxWipes = 2, windowMi
  * - retorno exato para a última hunt (`lastSlug`)
  * - recuo automático para uma rota mais fraca após wipes repetidos (`retreat: true`)
  * - fallback para a melhor hunt segura do catálogo se nenhuma anterior for conhecida
- */
-function selectRecoverySlugFromCatalog(
+ */function selectRecoverySlugFromCatalog(
   hunts,
   {
     trainerLevel = 1,
@@ -2858,8 +2913,7 @@ function selectRecoverySlugFromCatalog(
   // Sem histórico: escolhe a hunt liberada mais alta até o nível do Pokémon ativo
   const safePool = unlocked.filter((h) => h.nivel <= safePokeLv);
   return safePool[0] || unlocked[unlocked.length - 1];
-}
-function selectRecoveryCandidate(candidates, { lastHunt, lastMeta, pokeLevel, retreat = false } = {}) {
+}function selectRecoveryCandidate(candidates, { lastHunt, lastMeta, pokeLevel, retreat = false } = {}) {
   if (!Array.isArray(candidates) || candidates.length === 0) return null;
   const safePokeLv = Number.isFinite(pokeLevel) ? pokeLevel : 1;
 
@@ -2899,8 +2953,7 @@ function selectRecoveryCandidate(candidates, { lastHunt, lastMeta, pokeLevel, re
 
   const safeForPoke = candidates.filter((c) => c.areaLevel <= safePokeLv);
   return safeForPoke[0] || candidates[candidates.length - 1];
-}
-async function healTeamAtCenter(ctx) {
+}async function healTeamAtCenter(ctx) {
   const { config, state, dom } = ctx;
   if (!config.centerRecovery.autoHealClick) return false;
 
@@ -2938,16 +2991,14 @@ async function healTeamAtCenter(ctx) {
   }
 
   return false;
-}
-function ensureNativeAutoReturnCheckbox(ctx) {
+}function ensureNativeAutoReturnCheckbox(ctx) {
   const { config, dom } = ctx;
   if (!config.centerRecovery.keepNativeAutoReturn) return;
   const chk = dom.$(SEL.autoVoltarHuntChk);
   if (chk && chk.checked === false && dom.isInteractable(chk)) {
     chk.click();
   }
-}
-async function tickCenterRecovery(ctx, { immediate = false } = {}) {
+}async function tickCenterRecovery(ctx, { immediate = false } = {}) {
   const { config, state, dom } = ctx;
   if (!immediate && (config.paused || !config.centerRecovery.enabled)) {
     state.centerDetectedAt = null;
@@ -3189,17 +3240,19 @@ function createSessionRecord(hunt, poke, snap = null, markerMeta = null, now = D
     startSnap: snap,
     latestSnap: snap,
     logKills: 0,
+    logCaptures: 0,
     logXp: 0,
     logGold: 0,
     minHpPct: poke?.hpPercent ?? 100,
   };
-}
-function computeLiveMetrics(session, now = Date.now()) {
+}function computeLiveMetrics(session, now = Date.now()) {
   if (!session) {
     return {
       elapsedSec: 0,
       kills: 0,
       killsPerMin: 0,
+      captures: 0,
+      capturesPerHour: 0,
       xpPerMin: 0,
       xpPerHour: 0,
       goldPerHour: 0,
@@ -3216,12 +3269,16 @@ function computeLiveMetrics(session, now = Date.now()) {
 
   if (usePanel) {
     const dKills = Math.max(0, b.abates - a.abates);
+    const panelCaps =
+      b.capturas != null && a.capturas != null ? Math.max(0, b.capturas - a.capturas) : 0;
+    const dCaptures = panelCaps > 0 ? panelCaps : session.logCaptures || 0;
     const dXp = Math.max(0, b.xpPokemon - a.xpPokemon);
     const dGold = Math.max(0, b.gold - a.gold);
     const dRevives = Math.max(0, b.revivesUsados - a.revivesUsados);
     const dPotions = Math.max(0, b.pocoesUsadas - a.pocoesUsadas);
 
     const killsPerMin = +(dKills / minutes).toFixed(2);
+    const capturesPerHour = dCaptures > 0 ? +((dCaptures / minutes) * 60).toFixed(1) : 0;
     const xpPerMin = Math.round(dXp / minutes);
     const xpPerHour = b.xpPokemonH > 0 ? b.xpPokemonH : xpPerMin * 60;
     const goldPerHour = b.goldH > 0 ? b.goldH : Math.round((dGold / minutes) * 60);
@@ -3231,6 +3288,8 @@ function computeLiveMetrics(session, now = Date.now()) {
       elapsedSec,
       kills: dKills,
       killsPerMin,
+      captures: dCaptures,
+      capturesPerHour,
       xpPerMin,
       xpPerHour,
       goldPerHour,
@@ -3240,19 +3299,22 @@ function computeLiveMetrics(session, now = Date.now()) {
   }
 
   const killsPerMin = +(session.logKills / minutes).toFixed(2);
+  const dCaptures = session.logCaptures || 0;
+  const capturesPerHour = dCaptures > 0 ? +((dCaptures / minutes) * 60).toFixed(1) : 0;
   const xpPerMin = Math.round(session.logXp / minutes);
   return {
     elapsedSec,
     kills: session.logKills,
     killsPerMin,
+    captures: dCaptures,
+    capturesPerHour,
     xpPerMin,
     xpPerHour: xpPerMin * 60,
     goldPerHour: Math.round((session.logGold / minutes) * 60),
     safe: session.minHpPct >= 30,
     source: 'log',
   };
-}
-function scoreHuntMetrics(metrics, focusMode = 'xp') {
+}function scoreHuntMetrics(metrics, focusMode = 'xp') {
   if (!metrics || metrics.kills <= 0) return 0;
   const safetyWeight = metrics.safe ? 1 : 0.2;
   if (focusMode === 'seguro') {
@@ -3262,8 +3324,7 @@ function scoreHuntMetrics(metrics, focusMode = 'xp') {
     return (metrics.xpPerMin * 0.7 + (metrics.goldPerHour / 60) * 0.3) * safetyWeight;
   }
   return metrics.xpPerMin * safetyWeight;
-}
-function tickTelemetry(ctx) {
+}function tickTelemetry(ctx) {
   const { state, dom } = ctx;
   const hunt = dom.getCurrentHunt();
   const poke = dom.getActivePokemon();
@@ -3297,8 +3358,7 @@ function tickTelemetry(ctx) {
     }
     state.session.latestSnap = snap;
   }
-}
-function saveSessionBenchmark(ctx) {
+}function saveSessionBenchmark(ctx) {
   const { state, storage } = ctx;
   const s = state.session;
   if (!s || !s.huntKey || s.huntKey === 'Centro / Fora') return;
@@ -3313,12 +3373,12 @@ function saveSessionBenchmark(ctx) {
     huntKey: s.huntKey,
     xpPerHour: m.xpPerHour,
     killsPerMin: m.killsPerMin,
+    capturesPerHour: m.capturesPerHour,
     safe: m.safe,
     updatedAt: Date.now(),
   };
   storage.setJson(STORAGE_KEYS.BENCHMARKS, history);
-}
-async function goToRecommendedSlug(ctx, slug, label = '') {
+}async function goToRecommendedSlug(ctx, slug, label = '') {
   const { state } = ctx;
   if (!slug) return false;
   if (!state.bridge.socketReady) {
@@ -3329,8 +3389,7 @@ async function goToRecommendedSlug(ctx, slug, label = '') {
   ctx.sendBridgeCmd({ cmd: 'huntSwitch.queue', slug });
   ctx.setNote(`⏳ Agendando ida para ${label || slug}...`);
   return true;
-}
-async function goQuickBestXpHunt(ctx) {
+}async function goQuickBestXpHunt(ctx) {
   const { config, state, dom } = ctx;
   return ctx.withModalLock(
     'Buscando Hunt XP',
@@ -3427,8 +3486,7 @@ async function goQuickBestXpHunt(ctx) {
     },
     { force: true }
   );
-}
-async function benchmarkBestXpHunt(ctx) {
+}async function benchmarkBestXpHunt(ctx) {
   const { config, state, dom } = ctx;
   return ctx.withModalLock(
     'Testando Melhores Hunts',
@@ -3514,8 +3572,7 @@ async function benchmarkBestXpHunt(ctx) {
     },
     { force: true }
   );
-}
-async function tickAutoAdvanceHunt(ctx) {
+}async function tickAutoAdvanceHunt(ctx) {
   const { config, state, dom } = ctx;
   if (config.paused || !config.grind.autoAdvanceOnLevel) return;
   if (state.modalLock || dom.isInSpecialArena() || dom.getVisibleModal() || state.shinyOnScreen) return;
@@ -3540,7 +3597,106 @@ async function tickAutoAdvanceHunt(ctx) {
 
 // --- src/modules/target-capture.js ---
 const BALL_KEY_TO_IDX = { poke: 0, great: 1, super: 2, ultra: 3, beast: 4 };
-function isShinyCaidoButton(btn) {
+const CAPTURE_WINDOW_10M_MS = 10 * 60 * 1000;
+const CAPTURE_WINDOW_60M_MS = 60 * 60 * 1000;function createCaptureTracker(now = Date.now()) {
+  return {
+    startedAt: now,
+    totalCaptures: 0,
+    ballsThrown: 0,
+    shiniesCaptured: 0,
+    timestamps: [],
+  };
+}function recordCaptureEvent(ctx, { source = 'bridge', count = 1, isShiny = false, now = Date.now() } = {}) {
+  const { state } = ctx;
+  if (!state) return false;
+
+  if (source === 'bridge') {
+    state.lastBridgeCaptureAt = now;
+  } else if (source === 'log') {
+    const recentlyBridged = now - (state.lastBridgeCaptureAt || 0) < 2500;
+    state.lastLogCaptureAt = now;
+    if (recentlyBridged) return false;
+  } else if (source === 'panel') {
+    const recentlyHandled =
+      now - (state.lastBridgeCaptureAt || 0) < 2500 ||
+      now - (state.lastLogCaptureAt || 0) < 2500;
+    if (recentlyHandled) return false;
+  }
+
+  const safeCount = Math.max(1, Math.floor(Number(count) || 1));
+  if (state.stats) {
+    state.stats.captures = (state.stats.captures || 0) + safeCount;
+  }
+  if (state.session) {
+    state.session.logCaptures = (state.session.logCaptures || 0) + safeCount;
+  }
+  if (!state.captureTracker) {
+    state.captureTracker = createCaptureTracker(now);
+  }
+
+  const tracker = state.captureTracker;
+  tracker.totalCaptures += safeCount;
+  if (isShiny) tracker.shiniesCaptured += 1;
+
+  for (let i = 0; i < safeCount; i++) {
+    tracker.timestamps.push(now);
+  }
+  const cutoff = now - CAPTURE_WINDOW_60M_MS;
+  if (tracker.timestamps.length > 0 && tracker.timestamps[0] < cutoff) {
+    tracker.timestamps = tracker.timestamps.filter((ts) => ts >= cutoff);
+  }
+  return true;
+}function computeCaptureRateMetrics(tracker, now = Date.now()) {
+  if (!tracker) {
+    return {
+      elapsedSec: 0,
+      totalCaptures: 0,
+      shiniesCaptured: 0,
+      capturesPerHour: 0,
+      recentCapturesPerHour: 0,
+      last10mCaptures: 0,
+      last60mCaptures: 0,
+      ballsThrown: 0,
+      catchRatePct: null,
+    };
+  }
+
+  const elapsedSec = Math.max(1, Math.floor((now - tracker.startedAt) / 1000));
+  const totalCaptures = Math.max(0, Number(tracker.totalCaptures) || 0);
+  const capturesPerHour = totalCaptures > 0 ? +(totalCaptures / (elapsedSec / 3600)).toFixed(1) : 0;
+
+  const ts = Array.isArray(tracker.timestamps) ? tracker.timestamps : [];
+  const cutoff10m = now - CAPTURE_WINDOW_10M_MS;
+  const cutoff60m = now - CAPTURE_WINDOW_60M_MS;
+  let last10mCaptures = 0;
+  let last60mCaptures = 0;
+  for (const t of ts) {
+    if (t <= now) {
+      if (t >= cutoff60m) last60mCaptures++;
+      if (t >= cutoff10m) last10mCaptures++;
+    }
+  }
+
+  const recentWindowSec = Math.max(1, Math.min(elapsedSec, 600));
+  const recentCapturesPerHour =
+    last10mCaptures > 0 ? +(last10mCaptures / (recentWindowSec / 3600)).toFixed(1) : 0;
+
+  const ballsThrown = Math.max(0, Number(tracker.ballsThrown) || 0);
+  const catchRatePct =
+    ballsThrown > 0 ? Math.min(100, Math.round((totalCaptures / ballsThrown) * 100)) : null;
+
+  return {
+    elapsedSec,
+    totalCaptures,
+    shiniesCaptured: Math.max(0, Number(tracker.shiniesCaptured) || 0),
+    capturesPerHour,
+    recentCapturesPerHour,
+    last10mCaptures,
+    last60mCaptures,
+    ballsThrown,
+    catchRatePct,
+  };
+}function isShinyCaidoButton(btn) {
   if (!btn) return false;
   const cls = (btn.className || '').toLowerCase();
   const txt = btn.textContent || '';
@@ -3551,14 +3707,12 @@ function isShinyCaidoButton(btn) {
     txt.includes('✨') ||
     normalizeText(txt).includes('shiny')
   );
-}
-function getCaidoSpeciesName(btn) {
+}function getCaidoSpeciesName(btn) {
   if (!btn) return '';
   const whoEl = btn.querySelector?.(SEL.caidoWho);
   const raw = whoEl ? whoEl.textContent : btn.textContent;
   return extractSpeciesFromCaidoText(raw);
-}
-function resolveBallOrder(captureCfg, { isShiny = false, targetLv = 1 } = {}) {
+}function resolveBallOrder(captureCfg, { isShiny = false, targetLv = 1 } = {}) {
   if (isShiny) {
     const base = [4, 3, 2, 1, 0];
     const pref = BALL_KEY_TO_IDX[captureCfg.shinyBall];
@@ -3570,8 +3724,7 @@ function resolveBallOrder(captureCfg, { isShiny = false, targetLv = 1 } = {}) {
     return [pref, ...base.filter((i) => i !== pref)];
   }
   return targetLv >= 25 ? [3, 2, 1, 0] : [0, 1, 2, 3];
-}
-function shouldThrowAtCaido(captureCfg, { isShiny, speciesName }) {
+}function shouldThrowAtCaido(captureCfg, { isShiny, speciesName }) {
   if (isShiny && captureCfg.shinyGuard) return true;
   if (!captureCfg.autoCatchEnabled && !captureCfg.targetModeEnabled) return false;
 
@@ -3583,6 +3736,27 @@ function shouldThrowAtCaido(captureCfg, { isShiny, speciesName }) {
   }
 
   return Boolean(captureCfg.autoCatchEnabled);
+}function isPocketModeActive(ctx) {
+  const { state, dom } = ctx || {};
+  if (!dom) return false;
+  const ativo = dom.$(SEL.ativoCard);
+  if (ativo && dom.isVisible(ativo)) return false;
+  if (state?.bridge?.hasState && !state.bridge.noCentro) return true;
+  const docEl = dom.doc?.documentElement;
+  const body = dom.doc?.body;
+  const cls = `${docEl?.className || ''} ${body?.className || ''}`.toLowerCase();
+  if (cls.includes('pocket') || cls.includes('economia') || cls.includes('compact')) return true;
+  const caidos = dom.$(SEL.caidosList);
+  return Boolean(caidos && !dom.isVisible(caidos));
+}function isCaptureControlClickable(ctx, el) {
+  const { dom } = ctx || {};
+  if (!el || !dom) return false;
+  if (dom.isInteractable(el)) return true;
+  if (!isPocketModeActive(ctx)) return false;
+  if (!el.isConnected || dom.isInsideHud(el)) return false;
+  if (el.disabled || el.hidden || el.classList?.contains?.('hidden')) return false;
+  if (el.getAttribute?.('aria-disabled') === 'true' || el.getAttribute?.('aria-hidden') === 'true') return false;
+  return true;
 }
 
 function selectBestBallInDom(ctx, targetBtn) {
@@ -3602,7 +3776,7 @@ function selectBestBallInDom(ctx, targetBtn) {
         break;
       }
     }
-    if (chosenIdx !== -1 && chosenIdx !== currentIdx && dom.isInteractable(inv.chips[chosenIdx])) {
+    if (chosenIdx !== -1 && chosenIdx !== currentIdx && isCaptureControlClickable(ctx, inv.chips[chosenIdx])) {
       inv.chips[chosenIdx].click();
     }
   }
@@ -3626,12 +3800,11 @@ function selectBestBallInDom(ctx, targetBtn) {
         }
       }
     }
-    if (btnToPick && !btnToPick.classList.contains('on') && dom.isInteractable(btnToPick)) {
+    if (btnToPick && !btnToPick.classList.contains('on') && isCaptureControlClickable(ctx, btnToPick)) {
       btnToPick.click();
     }
   }
-}
-async function handleTargetCaptured(ctx, speciesName, capturedPokemon = null) {
+}async function handleTargetCaptured(ctx, speciesName, capturedPokemon = null) {
   const { config, state, dom } = ctx;
   if (!config.capture.targetModeEnabled) return false;
   const targets = parseTargetSpeciesList(config.capture.targetSpecies);
@@ -3719,12 +3892,11 @@ async function handleTargetCaptured(ctx, speciesName, capturedPokemon = null) {
 
   ctx.renderHud();
   return true;
-}
-function processCaidosContainer(ctx, container) {
+}function processCaidosContainer(ctx, container) {
   const { config, state, dom } = ctx;
   if (!ctx.isAlive() || config.paused || !container) return;
 
-  const allBtns = dom.$$(SEL.caidoBtn, container).filter(dom.isInteractable);
+  const allBtns = dom.$$(SEL.caidoBtn, container).filter((btn) => isCaptureControlClickable(ctx, btn));
   const shinyBtns = allBtns.filter(isShinyCaidoButton);
 
   if (shinyBtns.length > 0) {
@@ -3786,7 +3958,7 @@ function processCaidosContainer(ctx, container) {
     state.throwTimer = null;
     state.throwPending = false;
     if (!ctx.isAlive() || config.paused) return;
-    if (!dom.isInteractable(nextBtn)) return;
+    if (!isCaptureControlClickable(ctx, nextBtn)) return;
 
     selectBestBallInDom(ctx, nextBtn);
     const species = getCaidoSpeciesName(nextBtn);
@@ -3797,13 +3969,15 @@ function processCaidosContainer(ctx, container) {
 
     nextBtn.click();
     state.stats.ballsThrown++;
+    if (state.captureTracker) {
+      state.captureTracker.ballsThrown++;
+    }
 
     if (state.observedCaidosNode) {
       processCaidosContainer(ctx, state.observedCaidosNode);
     }
   }, waitMs);
-}
-function onCombatLogMutation(ctx, node) {
+}function onCombatLogMutation(ctx, node) {
   const { state } = ctx;
   if (!ctx.isAlive() || !node || node.nodeType !== 1) return;
   const parsed = parseCombatLogEntry(node.textContent || '');
@@ -3816,8 +3990,7 @@ function onCombatLogMutation(ctx, node) {
       state.session.logGold += parsed.gold;
     }
   } else if (parsed.kind === 'capture') {
-    state.stats.captures++;
-    state.lastLogCaptureAt = Date.now();
+    recordCaptureEvent(ctx, { source: 'log', count: 1, isShiny: Boolean(parsed.isShiny) });
     const capturedSpecies = parsed.species || state.lastThrownSpecies || '';
     if (parsed.isShiny) {
       ctx.pushEvent('shiny', `✨ SHINY CAPTURADO: ${capturedSpecies || 'Pokémon'}!`);
@@ -3826,8 +3999,158 @@ function onCombatLogMutation(ctx, node) {
       void handleTargetCaptured(ctx, capturedSpecies);
     }
   }
-}
-function ensureCaptureObservers(ctx) {
+}function selectBestBallIdFromBridge(ctx, { isShiny = false, targetLv = 1 } = {}) {
+  const { config, state, dom } = ctx;
+  const order = resolveBallOrder(config.capture, { isShiny, targetLv });
+  const balls = state?.bridge?.balls || {};
+  const catalog = Array.isArray(state?.bridge?.ballCatalog) ? state.bridge.ballCatalog : [];
+
+  const idxToBallId = new Map();
+  for (const entry of catalog) {
+    if (!entry || entry.id == null) continue;
+    const normName = normalizeText(entry.nome || '');
+    const matched = BALL_MATCHERS.find((m) => normName.includes(m.token) || normName.includes(m.key));
+    if (matched) idxToBallId.set(matched.idx, Number(entry.id));
+  }
+  for (const m of BALL_MATCHERS) {
+    if (!idxToBallId.has(m.idx)) idxToBallId.set(m.idx, m.idx + 1);
+  }
+
+  const hasBridgeCounts = Object.keys(balls).length > 0;
+  if (hasBridgeCounts) {
+    for (const idx of order) {
+      const id = idxToBallId.get(idx);
+      const qty = Number(balls[id] ?? balls[String(id)] ?? 0);
+      if (id != null && qty > 0) return id;
+    }
+    return null;
+  }
+
+  const inv = dom?.getBallInventory?.();
+  if (inv && Array.isArray(inv.counts)) {
+    for (const idx of order) {
+      if ((inv.counts[idx] || 0) > 0) return idxToBallId.get(idx) ?? idx + 1;
+    }
+    if (inv.total !== null && inv.total <= 0) return null;
+  }
+
+  return idxToBallId.get(order[0]) ?? 1;
+}function processBridgeCaidos(ctx) {
+  const { config, state, dom } = ctx;
+  if (!ctx.isAlive() || config.paused) return false;
+  if (!state.bridge?.socketReady) return false;
+
+  // Se há botões de caído visíveis no DOM normal, deixa o fluxo DOM agir para evitar arremesso duplo
+  const caidosNode = dom.$(SEL.caidosList);
+  if (caidosNode) {
+    const visibleDomBtns = dom.$$(SEL.caidoBtn, caidosNode).filter(dom.isInteractable);
+    if (visibleDomBtns.length > 0) return false;
+  }
+
+  const now = Date.now();
+  const rawCaidos = Array.isArray(state.bridge.caidos) ? state.bridge.caidos : [];
+  const activeCaidos = rawCaidos.filter((c) => c && c.slot != null && (c.expiraEm || 0) > now);
+  if (activeCaidos.length === 0) {
+    if (!caidosNode || !dom.isVisible(caidosNode)) {
+      state.shinyOnScreen = false;
+    }
+    return false;
+  }
+
+  const shinyCaidos = activeCaidos.filter((c) => Boolean(c.shiny));
+  if (shinyCaidos.length > 0) {
+    state.shinyOnScreen = true;
+    for (const c of shinyCaidos) {
+      const slotKey = `ws:${c.slot}`;
+      if (!state.notifiedShinies.has(slotKey)) {
+        state.notifiedShinies.add(slotKey);
+        state.stats.shiniesSeen++;
+        if (config.capture.shinySound) dom.playTone(1245, 0.25);
+        const who = c.nome || 'Pokémon';
+        ctx.pushEvent('shiny', `✨ SHINY EM CAMPO (Pocket): ${who}!`);
+        ctx.setNote(`✨ SHINY DETECTADO: ${who}!`);
+      }
+    }
+  } else {
+    state.shinyOnScreen = false;
+  }
+
+  const eligible = activeCaidos.filter((c) =>
+    shouldThrowAtCaido(config.capture, {
+      isShiny: Boolean(c.shiny),
+      speciesName: c.nome || '',
+    })
+  );
+
+  if (eligible.length === 0 || state.throwPending) return false;
+  if (dom.getVisibleModal() && !(config.capture.shinyGuard && shinyCaidos.length > 0)) return false;
+
+  const shiniesFirst = eligible.filter((c) => Boolean(c.shiny));
+  const normals = eligible.filter((c) => !c.shiny);
+  const orderedNormals = config.capture.prioritizeExpiring
+    ? [...normals].sort((a, b) => (a.expiraEm || 0) - (b.expiraEm || 0))
+    : normals;
+  const ordered = [...shiniesFirst, ...orderedNormals];
+
+  if (!state.bridgeCaidoTriedAt) state.bridgeCaidoTriedAt = new Map();
+  const nextCaido = ordered.find((c) => {
+    const lastTry = state.bridgeCaidoTriedAt.get(String(c.slot)) || 0;
+    const retryMs = c.shiny ? 1350 : 4200;
+    return now - lastTry >= retryMs;
+  });
+
+  if (!nextCaido) return false;
+
+  const ballId = selectBestBallIdFromBridge(ctx, {
+    isShiny: Boolean(nextCaido.shiny),
+    targetLv: nextCaido.level || dom.getCurrentHunt()?.targetLevel || 1,
+  });
+  if (ballId == null) {
+    ctx.setNote('Sem Pokébolas no estoque!');
+    return false;
+  }
+
+  const waitMs = Math.max(0, 1150 - (now - (state.lastThrowAt || 0))) + dom.randomDelay(70, 160);
+  state.throwPending = true;
+
+  state.throwTimer = setTimeout(() => {
+    state.throwTimer = null;
+    state.throwPending = false;
+    if (!ctx.isAlive() || config.paused || !state.bridge?.socketReady) return;
+
+    const currentStillAlive = (state.bridge.caidos || []).some(
+      (c) => c && String(c.slot) === String(nextCaido.slot) && (c.expiraEm || 0) > Date.now()
+    );
+    if (!currentStillAlive) return;
+
+    const chosenBallId = selectBestBallIdFromBridge(ctx, {
+      isShiny: Boolean(nextCaido.shiny),
+      targetLv: nextCaido.level || dom.getCurrentHunt()?.targetLevel || 1,
+    });
+    if (chosenBallId == null) {
+      ctx.setNote('Sem Pokébolas no estoque!');
+      return;
+    }
+
+    const thrownNow = Date.now();
+    state.bridgeCaidoTriedAt.set(String(nextCaido.slot), thrownNow);
+    state.lastThrowAt = thrownNow;
+    state.lastThrownSpecies = nextCaido.nome || '';
+    state.lastThrownAt = thrownNow;
+
+    ctx.sendBridgeCmd({ cmd: 'ball.throw', ballId: chosenBallId, slot: nextCaido.slot });
+    state.stats.ballsThrown++;
+    if (state.captureTracker) {
+      state.captureTracker.ballsThrown++;
+    }
+
+    if ((state.bridge.caidos || []).length > 1) {
+      processBridgeCaidos(ctx);
+    }
+  }, waitMs);
+
+  return true;
+}function ensureCaptureObservers(ctx) {
   const { config, state, dom } = ctx;
   if (!ctx.isAlive()) return;
 
@@ -3844,6 +4167,9 @@ function ensureCaptureObservers(ctx) {
   }
   if (state.observedCaidosNode && !config.paused) {
     processCaidosContainer(ctx, state.observedCaidosNode);
+  }
+  if (!config.paused) {
+    processBridgeCaidos(ctx);
   }
 
   const logNode = dom.$(SEL.hudLog);
@@ -3866,11 +4192,8 @@ function ensureCaptureObservers(ctx) {
   if (snap) {
     if (state.lastPanelCaptures !== null && snap.capturas > state.lastPanelCaptures) {
       const delta = snap.capturas - state.lastPanelCaptures;
-      const recentHandled =
-        Date.now() - (state.lastLogCaptureAt || 0) < 2500 ||
-        Date.now() - (state.lastBridgeCaptureAt || 0) < 2500;
-      if (!recentHandled) {
-        state.stats.captures += delta;
+      const recorded = recordCaptureEvent(ctx, { source: 'panel', count: delta });
+      if (recorded) {
         if (
           config.capture.targetModeEnabled &&
           state.lastThrownSpecies &&
@@ -3890,8 +4213,7 @@ function ensureCaptureObservers(ctx) {
  * - 'equilibrar': treina o Pokémon elegível de menor nível, mas resgata (troca pro mais forte) se o HP cair abaixo de rescueHpPct.
  * - 'sazonal': troca para o mais forte que possua o Tipo do Dia Sazonal.
  * - 'meta_nivel': treina o Pokémon ativo até atingir targetLevelCap, depois passa pro próximo abaixo da meta.
- */
-function chooseNextTeamPokemon(team, active, teamCfg, { trainerLevel = null, huntLevel = 1, dayType = null } = {}) {
+ */function chooseNextTeamPokemon(team, active, teamCfg, { trainerLevel = null, huntLevel = 1, dayType = null } = {}) {
   if (!Array.isArray(team) || team.length < 2 || !active) return null;
   const mode = teamCfg?.rotationMode || 'off';
   if (mode === 'off') return null;
@@ -3965,8 +4287,7 @@ function chooseNextTeamPokemon(team, active, teamCfg, { trainerLevel = null, hun
   }
 
   return null;
-}
-function evaluateEvolutionDialogRows(rows) {
+}function evaluateEvolutionDialogRows(rows) {
   if (!Array.isArray(rows) || rows.length === 0) {
     return { ok: false, reason: 'requisitos não visíveis' };
   }
@@ -3978,8 +4299,7 @@ function evaluateEvolutionDialogRows(rows) {
     return { ok: false, reason: `falta ${missing.map((m) => m.text).join(', ')}` };
   }
   return { ok: true, reason: '' };
-}
-function tickTeamRotation(ctx) {
+}function tickTeamRotation(ctx) {
   const { config, state, dom } = ctx;
   if (config.paused || config.team.rotationMode === 'off') return;
   if (state.modalLock || dom.isInSpecialArena()) return;
@@ -4009,8 +4329,7 @@ function tickTeamRotation(ctx) {
   state.stats.teamSwaps++;
   ctx.pushEvent('info', decision.reason);
   ctx.setNote(decision.reason);
-}
-async function tickAutoEvolve(ctx) {
+}async function tickAutoEvolve(ctx) {
   const { config, state, dom } = ctx;
   if (config.paused || !config.team.autoEvolve) return;
   if (state.modalLock || dom.getVisibleModal() || dom.isInSpecialArena() || state.shinyOnScreen) return;
@@ -4071,8 +4390,7 @@ async function tickAutoEvolve(ctx) {
 }
 
 // --- src/modules/duplicate-keeper.js ---
-const pauseMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const DUPLICATE_CRITERIA = {
+const pauseMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));const DUPLICATE_CRITERIA = {
   rank: 'Melhor Rank / Nota',
   iv: 'Maior IV (%)',
   level: 'Maior Nível',
@@ -4105,8 +4423,7 @@ function getMetricVector(pk, criterion) {
   }
   // default: 'rank'
   return [rankScore, nota, ivTotal, potencia, level];
-}
-function comparePokemonsByCriterion(a, b, criterion = 'rank') {
+}function comparePokemonsByCriterion(a, b, criterion = 'rank') {
   const va = getMetricVector(a, criterion);
   const vb = getMetricVector(b, criterion);
   for (let i = 0; i < va.length; i++) {
@@ -4126,8 +4443,7 @@ function formatMetricSummary(pk, criterion) {
 /**
  * Planeja quais Pokémon repetidos devem ser guardados (enviados ao Depósito),
  * mantendo sempre o(s) mais forte(s) conforme o critério escolhido.
- */
-function planDuplicateStorage({
+ */function planDuplicateStorage({
   teamDetails = [],
   collectionDetails = [],
   activeId = null,
@@ -4238,8 +4554,7 @@ function planDuplicateStorage({
     actions,
     totalDuplicates: actions.length,
   };
-}
-function getPendingDuplicateCount(ctx) {
+}function getPendingDuplicateCount(ctx) {
   const { config, state } = ctx;
   const plan = planDuplicateStorage({
     teamDetails: state.bridge?.teamDetails || [],
@@ -4253,8 +4568,7 @@ function getPendingDuplicateCount(ctx) {
     },
   });
   return plan.totalDuplicates;
-}
-async function runDuplicateStorage(ctx, { force = false } = {}) {
+}async function runDuplicateStorage(ctx, { force = false } = {}) {
   const { config, state, dom, sendBridgeCmd } = ctx;
   if (!state.alive) return { moved: 0 };
   if (!force && (config.paused || !config.team.autoStoreDuplicates)) return { moved: 0 };
@@ -4362,8 +4676,7 @@ async function runDuplicateStorage(ctx, { force = false } = {}) {
  * Planeja promoções automáticas da Box/Coleção para a Equipe:
  * para cada Pokémon na Equipe, verifica se existe um exemplar da MESMA espécie
  * fora da equipe (Box/Depósito/Coleção) estritamente mais forte segundo o critério escolhido.
- */
-function planBoxUpgradesForTeam({
+ */function planBoxUpgradesForTeam({
   teamDetails = [],
   boxCandidates = [],
   activeId = null,
@@ -4482,8 +4795,7 @@ function getActiveSkipBoxIds(state) {
     else map.delete(id);
   }
   return skip;
-}
-function getPendingBoxUpgradeCount(ctx) {
+}function getPendingBoxUpgradeCount(ctx) {
   const { config, state } = ctx;
   const plan = planBoxUpgradesForTeam({
     teamDetails: state.bridge?.teamDetails || [],
@@ -4496,8 +4808,7 @@ function getPendingBoxUpgradeCount(ctx) {
     },
   });
   return plan.totalUpgrades;
-}
-async function runBoxUpgrades(ctx, { force = false } = {}) {
+}async function runBoxUpgrades(ctx, { force = false } = {}) {
   const { config, state, dom, sendBridgeCmd } = ctx;
   if (!state.alive) return { upgraded: 0 };
   if (!force && (config.paused || !config.team.autoUpgradeFromBox)) return { upgraded: 0 };
@@ -4642,8 +4953,7 @@ function applyEcoMode(doc, enabled) {
     }
   `;
   (doc.head || doc.documentElement).appendChild(style);
-}
-async function tickDailyPass(ctx, force = false) {
+}async function tickDailyPass(ctx, force = false) {
   const { config, state, dom, storage } = ctx;
   if (!force && (config.paused || !config.extras.autoDailyPass)) return;
   if (state.modalLock || dom.isInSpecialArena() || state.shinyOnScreen) return;
@@ -4682,8 +4992,7 @@ async function tickDailyPass(ctx, force = false) {
       await dom.closeActiveModal();
     }
   }, { force });
-}
-async function tickFreePrey(ctx, force = false) {
+}async function tickFreePrey(ctx, force = false) {
   const { config, state, dom, storage } = ctx;
   if (!force && (config.paused || !config.extras.autoFreePrey)) return;
   if (state.modalLock || dom.isInSpecialArena() || state.shinyOnScreen) return;
@@ -4758,8 +5067,7 @@ async function tickFreePrey(ctx, force = false) {
       await dom.closeActiveModal();
     }
   }, { force });
-}
-async function hopTopCatchRoute(ctx, force = false) {
+}async function hopTopCatchRoute(ctx, force = false) {
   const { state, dom } = ctx;
   return ctx.withModalLock('Top Catch Hop', async () => {
     const poke = dom.getActivePokemon();
@@ -4795,8 +5103,7 @@ async function hopTopCatchRoute(ctx, force = false) {
     }
     return ok;
   }, { force });
-}
-async function goNextManualQueueHunt(ctx) {
+}async function goNextManualQueueHunt(ctx) {
   const { config, state, dom, storage } = ctx;
   const entries = parseManualQueue(config.extras.manualQueueText);
   if (entries.length === 0) {
@@ -5079,8 +5386,27 @@ const HUD_CSS = `
   }
   .sum-metrics {
     display: grid;
-    grid-template-columns: 1.55fr 1fr 0.95fr;
+    grid-template-columns: 1.45fr 0.95fr 0.85fr 0.85fr;
     gap: 7px;
+  }
+  .cap-rate-val {
+    color: #86efac;
+  }
+  .cap-stats-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 6px;
+  }
+  .pill-time {
+    font-size: 10.5px;
+    text-transform: none;
+    letter-spacing: 0;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: rgba(15, 23, 42, 0.65);
+    border: 1px solid rgba(148, 163, 184, 0.18);
+    color: #cbd5e1;
   }
   .metric-chip {
     display: flex;
@@ -5815,8 +6141,7 @@ function ensureObserverOn(key, node, onChange, opts = { childList: true, subtree
   });
   observer.observe(node, opts);
   overlayObservers.set(key, { node, observer });
-}
-function clearGameOverlays(doc) {
+}function clearGameOverlays(doc) {
   disconnectOverlayObservers();
   if (!doc) return;
   isMutating = true;
@@ -5922,8 +6247,7 @@ function getSpacedText(el) {
     if (parts.length > 0) return parts.join(' ').replace(/\s+/g, ' ').trim();
   }
   return String(el.textContent || '').replace(/\s+/g, ' ').trim();
-}
-function parseCardStatsFromText(rawText) {
+}function parseCardStatsFromText(rawText) {
   const txt = String(rawText || '').replace(/\s+/g, ' ').trim();
   if (!txt || txt.length > 420) return null;
 
@@ -6135,8 +6459,7 @@ function syncBoxModalBadges(ctx, doc, reSync) {
 /**
  * Injeta e mantém estáveis (via MutationObserver síncrono antes do repaint) os selos de Rank (S+..D)
  * na barra da equipe (#time), no Pokémon ativo (#ativo-card), na Box/Coleção/Depósito e o multiplicador em #hud-hunt.
- */
-function syncGameOverlays(ctx) {
+ */function syncGameOverlays(ctx) {
   const { config, state, dom } = ctx;
   const doc = dom.doc;
   if (!doc) return;
@@ -6319,7 +6642,7 @@ function createHudController(ctx) {
           <div class="brand">
             <span class="dot" id="pih-dot"></span>
             <span>PokeIdle Companion</span>
-            <span class="brand-ver">v1.16</span>
+            <span class="brand-ver">v${VERSION}</span>
           </div>
           <div class="head-btns">
             <button class="icon-btn" id="btn-pause" title="Pausar / Retomar">${config.paused ? '▶' : '⏸'}</button>
@@ -6347,6 +6670,10 @@ function createHudController(ctx) {
             <div class="metric-chip">
               <span class="sum-lbl">Abates/m</span>
               <span class="sum-val" id="sum-kpm">—</span>
+            </div>
+            <div class="metric-chip">
+              <span class="sum-lbl">Cap/h</span>
+              <span class="sum-val cap-rate-val" id="sum-cph">—</span>
             </div>
           </div>
           <div class="sum-item wide target-banner" id="sum-target-row" style="display:none">
@@ -6448,6 +6775,34 @@ function createHudController(ctx) {
 
           <!-- ABA 2: CAPTURA & ALVO -->
           <div class="pane" data-pane="capture">
+            <div class="card">
+              <div class="card-title">
+                <span>📊 Ritmo de Capturas</span>
+                <div class="row" style="gap:6px">
+                  <span class="pill-time" id="lbl-cap-elapsed">0s</span>
+                  <button class="btn sm" id="btn-reset-cap-rate" title="Zerar contador de Capturas/h">Zerar</button>
+                </div>
+              </div>
+              <div class="cap-stats-grid">
+                <div class="metric-chip">
+                  <span class="sum-lbl">Capturas/h</span>
+                  <span class="sum-val cap-rate-val" id="cap-rate-session">—</span>
+                </div>
+                <div class="metric-chip">
+                  <span class="sum-lbl">Ritmo (10m)</span>
+                  <span class="sum-val" id="cap-rate-10m">—</span>
+                </div>
+                <div class="metric-chip">
+                  <span class="sum-lbl">Sessão / 1h</span>
+                  <span class="sum-val" id="cap-total-1h">0 (0/1h)</span>
+                </div>
+                <div class="metric-chip">
+                  <span class="sum-lbl">Acerto Bolas</span>
+                  <span class="sum-val" id="cap-efficiency">—</span>
+                </div>
+              </div>
+            </div>
+
             <div class="card highlight">
               <div class="card-title">
                 <span>🎯 Caçar Pokémon e Parar</span>
@@ -6770,6 +7125,7 @@ function createHudController(ctx) {
     refs.sumLoc = q('#sum-loc');
     refs.sumXph = q('#sum-xph');
     refs.sumKpm = q('#sum-kpm');
+    refs.sumCph = q('#sum-cph');
     refs.sumTargetRow = q('#sum-target-row');
     refs.sumTarget = q('#sum-target');
     refs.foot = q('#pih-foot');
@@ -6875,6 +7231,11 @@ function createHudController(ctx) {
     });
 
     // ABA 2: Captura & Alvo
+    q('#btn-reset-cap-rate').addEventListener('click', () => {
+      state.captureTracker = createCaptureTracker(Date.now());
+      ctx.setNote('Contador de Capturas/h zerado.');
+      render();
+    });
     q('#tog-target-mode').addEventListener('click', () => {
       config.capture.targetModeEnabled = !config.capture.targetModeEnabled;
       if (config.capture.targetModeEnabled) state.manualCenterHold = false;
@@ -7272,6 +7633,11 @@ function createHudController(ctx) {
 
     refs.sumXph.textContent = metrics.xpPerHour > 0 ? formatCompactPt(metrics.xpPerHour) : '—';
     refs.sumKpm.textContent = metrics.killsPerMin > 0 ? String(metrics.killsPerMin) : '—';
+    const capMetrics = computeCaptureRateMetrics(state.captureTracker);
+    const liveCapRate = capMetrics.capturesPerHour > 0 ? capMetrics.capturesPerHour : metrics.capturesPerHour;
+    if (refs.sumCph) {
+      refs.sumCph.textContent = formatRatePerHour(liveCapRate);
+    }
 
     if (config.capture.targetModeEnabled && config.capture.targetSpecies.trim()) {
       refs.sumTargetRow.style.display = 'flex';
@@ -7438,6 +7804,23 @@ function createHudController(ctx) {
     }
 
     // Aba 2
+    const capRate = computeCaptureRateMetrics(state.captureTracker);
+    const capElapsedEl = q('#lbl-cap-elapsed');
+    if (capElapsedEl) capElapsedEl.textContent = formatDurationShort(capRate.elapsedSec);
+    const capSessEl = q('#cap-rate-session');
+    if (capSessEl) capSessEl.textContent = formatRatePerHour(capRate.capturesPerHour);
+    const cap10mEl = q('#cap-rate-10m');
+    if (cap10mEl) cap10mEl.textContent = formatRatePerHour(capRate.recentCapturesPerHour);
+    const capTotEl = q('#cap-total-1h');
+    if (capTotEl) capTotEl.textContent = `${capRate.totalCaptures} (${capRate.last60mCaptures}/1h)`;
+    const capEffEl = q('#cap-efficiency');
+    if (capEffEl) {
+      capEffEl.textContent =
+        capRate.catchRatePct != null
+          ? `${capRate.catchRatePct}% (${capRate.totalCaptures}/${capRate.ballsThrown})`
+          : '—';
+    }
+
     setToggleVisual('#tog-target-mode', config.capture.targetModeEnabled);
     const targetSel = q('#sel-target-species');
     if (targetSel && shadow.activeElement !== targetSel) {
@@ -7728,6 +8111,7 @@ function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.documen
     lastBridgeCaptureAt: 0,
     lastTargetCaptureTs: 0,
     lastTargetCaptureName: '',
+    bridgeCaidoTriedAt: new Map(),
     observedCaidosNode: null,
     caidosObserver: null,
     observedLogNode: null,
@@ -7743,6 +8127,7 @@ function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.documen
     queueIndex: 0,
     events: [],
     captureHistory: [],
+    captureTracker: createCaptureTracker(),
     timers: [],
     bridge: {
       socketReady: false,
@@ -7762,6 +8147,9 @@ function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.documen
       boxBestBySpecies: {},
       boxSameSpeciesCandidates: [],
       pokemonMeta: {},
+      balls: {},
+      ballCatalog: [],
+      caidos: [],
       combatLeftMs: 0,
       queue: null,
     },
@@ -7891,6 +8279,18 @@ function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.documen
     }
     if (data.pokemonMeta && typeof data.pokemonMeta === 'object') {
       state.bridge.pokemonMeta = data.pokemonMeta;
+    }
+    if (data.balls && typeof data.balls === 'object') {
+      state.bridge.balls = data.balls;
+    }
+    if (Array.isArray(data.ballCatalog) && data.ballCatalog.length > 0) {
+      state.bridge.ballCatalog = data.ballCatalog;
+    }
+    if (Array.isArray(data.caidos)) {
+      state.bridge.caidos = data.caidos;
+      if (!config.paused && data.caidos.length > 0) {
+        processBridgeCaidos(ctx);
+      }
     }
     if (data.combatLeftMs != null) state.bridge.combatLeftMs = Number(data.combatLeftMs) || 0;
     if ('queue' in data) state.bridge.queue = data.queue || null;
@@ -8033,18 +8433,18 @@ function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.documen
       );
       hud?.render();
     } else if (data.kind === 'capturado' && data.species) {
-      state.lastBridgeCaptureAt = Date.now();
-      state.stats.captures++;
+      const isShiny = Boolean(data.shiny || data.pokemon?.shiny);
+      recordCaptureEvent(ctx, { source: 'bridge', count: 1, isShiny });
       const time = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
       state.captureHistory.unshift({
         time,
         species: data.species,
         level: data.level || data.pokemon?.level || 1,
-        shiny: Boolean(data.shiny || data.pokemon?.shiny),
+        shiny: isShiny,
         pokemon: data.pokemon || null,
       });
       if (state.captureHistory.length > 30) state.captureHistory.length = 30;
-      if (data.shiny) {
+      if (isShiny) {
         ctx.pushEvent('shiny', `✨ SHINY CAPTURADO: ${data.species} (Nv ${data.level})!`);
       }
       void handleTargetCaptured(ctx, data.species, data.pokemon || null);
@@ -8125,6 +8525,8 @@ function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.documen
     const poke = dom.getActivePokemon();
     const hunt = dom.getCurrentHunt();
     const metrics = computeLiveMetrics(state.session);
+    const capMetrics = computeCaptureRateMetrics(state.captureTracker);
+    const liveCapRate = capMetrics.capturesPerHour > 0 ? capMetrics.capturesPerHour : metrics.capturesPerHour;
     return {
       paused: config.paused,
       lastNote: state.lastNote,
@@ -8135,6 +8537,12 @@ function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.documen
           ? '🏥 Centro Pokémon'
           : 'Fora de hunt',
       xpPerHour: metrics.xpPerHour > 0 ? formatCompactPt(metrics.xpPerHour) : '—',
+      capturesPerHour:
+        liveCapRate > 0
+          ? `${formatRatePerHour(liveCapRate)} (${capMetrics.totalCaptures})`
+          : capMetrics.totalCaptures > 0
+            ? `${capMetrics.totalCaptures} cap.`
+            : '—',
       targetSummary:
         config.capture.targetModeEnabled && config.capture.targetSpecies.trim()
           ? `${config.capture.targetSpecies.trim()} (${config.capture.targetCapturedCount}/${config.capture.targetGoalCount})`

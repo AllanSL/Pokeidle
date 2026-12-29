@@ -223,8 +223,27 @@ export const HUD_CSS = `
   }
   .sum-metrics {
     display: grid;
-    grid-template-columns: 1.55fr 1fr 0.95fr;
+    grid-template-columns: 1.45fr 0.95fr 0.85fr 0.85fr;
     gap: 7px;
+  }
+  .cap-rate-val {
+    color: #86efac;
+  }
+  .cap-stats-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 6px;
+  }
+  .pill-time {
+    font-size: 10.5px;
+    text-transform: none;
+    letter-spacing: 0;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: rgba(15, 23, 42, 0.65);
+    border: 1px solid rgba(148, 163, 184, 0.18);
+    color: #cbd5e1;
   }
   .metric-chip {
     display: flex;

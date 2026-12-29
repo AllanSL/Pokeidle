@@ -15,6 +15,7 @@ export function createSessionRecord(hunt, poke, snap = null, markerMeta = null, 
     startSnap: snap,
     latestSnap: snap,
     logKills: 0,
+    logCaptures: 0,
     logXp: 0,
     logGold: 0,
     minHpPct: poke?.hpPercent ?? 100,
@@ -27,6 +28,8 @@ export function computeLiveMetrics(session, now = Date.now()) {
       elapsedSec: 0,
       kills: 0,
       killsPerMin: 0,
+      captures: 0,
+      capturesPerHour: 0,
       xpPerMin: 0,
       xpPerHour: 0,
       goldPerHour: 0,
@@ -43,12 +46,16 @@ export function computeLiveMetrics(session, now = Date.now()) {
 
   if (usePanel) {
     const dKills = Math.max(0, b.abates - a.abates);
+    const panelCaps =
+      b.capturas != null && a.capturas != null ? Math.max(0, b.capturas - a.capturas) : 0;
+    const dCaptures = panelCaps > 0 ? panelCaps : session.logCaptures || 0;
     const dXp = Math.max(0, b.xpPokemon - a.xpPokemon);
     const dGold = Math.max(0, b.gold - a.gold);
     const dRevives = Math.max(0, b.revivesUsados - a.revivesUsados);
     const dPotions = Math.max(0, b.pocoesUsadas - a.pocoesUsadas);
 
     const killsPerMin = +(dKills / minutes).toFixed(2);
+    const capturesPerHour = dCaptures > 0 ? +((dCaptures / minutes) * 60).toFixed(1) : 0;
     const xpPerMin = Math.round(dXp / minutes);
     const xpPerHour = b.xpPokemonH > 0 ? b.xpPokemonH : xpPerMin * 60;
     const goldPerHour = b.goldH > 0 ? b.goldH : Math.round((dGold / minutes) * 60);
@@ -58,6 +65,8 @@ export function computeLiveMetrics(session, now = Date.now()) {
       elapsedSec,
       kills: dKills,
       killsPerMin,
+      captures: dCaptures,
+      capturesPerHour,
       xpPerMin,
       xpPerHour,
       goldPerHour,
@@ -67,11 +76,15 @@ export function computeLiveMetrics(session, now = Date.now()) {
   }
 
   const killsPerMin = +(session.logKills / minutes).toFixed(2);
+  const dCaptures = session.logCaptures || 0;
+  const capturesPerHour = dCaptures > 0 ? +((dCaptures / minutes) * 60).toFixed(1) : 0;
   const xpPerMin = Math.round(session.logXp / minutes);
   return {
     elapsedSec,
     kills: session.logKills,
     killsPerMin,
+    captures: dCaptures,
+    capturesPerHour,
     xpPerMin,
     xpPerHour: xpPerMin * 60,
     goldPerHour: Math.round((session.logGold / minutes) * 60),
@@ -143,6 +156,7 @@ export function saveSessionBenchmark(ctx) {
     huntKey: s.huntKey,
     xpPerHour: m.xpPerHour,
     killsPerMin: m.killsPerMin,
+    capturesPerHour: m.capturesPerHour,
     safe: m.safe,
     updatedAt: Date.now(),
   };

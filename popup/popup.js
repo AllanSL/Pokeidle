@@ -45,6 +45,7 @@ function renderSnapshot(snap) {
   $('st-poke').textContent = snap.pokemon || '—';
   $('st-hunt').textContent = snap.location || '—';
   $('st-xph').textContent = snap.xpPerHour || '—';
+  $('st-cph').textContent = snap.capturesPerHour || '—';
   $('st-target').textContent = snap.targetSummary || 'Desligado';
 }
 

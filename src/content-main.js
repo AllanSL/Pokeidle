@@ -1,10 +1,17 @@
 import { STORAGE_KEYS, SEL } from './core/constants.js';
-import { formatCompactPt } from './core/utils.js';
+import { formatCompactPt, formatRatePerHour } from './core/utils.js';
 import { createStorage } from './core/storage.js';
 import { createDomHelpers } from './dom/readers.js';
 import { tickCenterRecovery } from './modules/center-recovery.js';
 import { tickTelemetry, computeLiveMetrics, tickAutoAdvanceHunt } from './modules/xp-grind.js';
-import { ensureCaptureObservers, handleTargetCaptured } from './modules/target-capture.js';
+import {
+  ensureCaptureObservers,
+  handleTargetCaptured,
+  createCaptureTracker,
+  recordCaptureEvent,
+  computeCaptureRateMetrics,
+  processBridgeCaidos,
+} from './modules/target-capture.js';
 import { tickTeamRotation, tickAutoEvolve } from './modules/team-trainer.js';
 import { runDuplicateStorage, runBoxUpgrades } from './modules/duplicate-keeper.js';
 import { tickDailyPass, tickFreePrey, applyEcoMode } from './modules/extras-qol.js';
@@ -49,6 +56,7 @@ export function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.
     lastBridgeCaptureAt: 0,
     lastTargetCaptureTs: 0,
     lastTargetCaptureName: '',
+    bridgeCaidoTriedAt: new Map(),
     observedCaidosNode: null,
     caidosObserver: null,
     observedLogNode: null,
@@ -64,6 +72,7 @@ export function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.
     queueIndex: 0,
     events: [],
     captureHistory: [],
+    captureTracker: createCaptureTracker(),
     timers: [],
     bridge: {
       socketReady: false,
@@ -83,6 +92,9 @@ export function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.
       boxBestBySpecies: {},
       boxSameSpeciesCandidates: [],
       pokemonMeta: {},
+      balls: {},
+      ballCatalog: [],
+      caidos: [],
       combatLeftMs: 0,
       queue: null,
     },
@@ -212,6 +224,18 @@ export function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.
     }
     if (data.pokemonMeta && typeof data.pokemonMeta === 'object') {
       state.bridge.pokemonMeta = data.pokemonMeta;
+    }
+    if (data.balls && typeof data.balls === 'object') {
+      state.bridge.balls = data.balls;
+    }
+    if (Array.isArray(data.ballCatalog) && data.ballCatalog.length > 0) {
+      state.bridge.ballCatalog = data.ballCatalog;
+    }
+    if (Array.isArray(data.caidos)) {
+      state.bridge.caidos = data.caidos;
+      if (!config.paused && data.caidos.length > 0) {
+        processBridgeCaidos(ctx);
+      }
     }
     if (data.combatLeftMs != null) state.bridge.combatLeftMs = Number(data.combatLeftMs) || 0;
     if ('queue' in data) state.bridge.queue = data.queue || null;
@@ -354,18 +378,18 @@ export function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.
       );
       hud?.render();
     } else if (data.kind === 'capturado' && data.species) {
-      state.lastBridgeCaptureAt = Date.now();
-      state.stats.captures++;
+      const isShiny = Boolean(data.shiny || data.pokemon?.shiny);
+      recordCaptureEvent(ctx, { source: 'bridge', count: 1, isShiny });
       const time = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
       state.captureHistory.unshift({
         time,
         species: data.species,
         level: data.level || data.pokemon?.level || 1,
-        shiny: Boolean(data.shiny || data.pokemon?.shiny),
+        shiny: isShiny,
         pokemon: data.pokemon || null,
       });
       if (state.captureHistory.length > 30) state.captureHistory.length = 30;
-      if (data.shiny) {
+      if (isShiny) {
         ctx.pushEvent('shiny', `✨ SHINY CAPTURADO: ${data.species} (Nv ${data.level})!`);
       }
       void handleTargetCaptured(ctx, data.species, data.pokemon || null);
@@ -446,6 +470,8 @@ export function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.
     const poke = dom.getActivePokemon();
     const hunt = dom.getCurrentHunt();
     const metrics = computeLiveMetrics(state.session);
+    const capMetrics = computeCaptureRateMetrics(state.captureTracker);
+    const liveCapRate = capMetrics.capturesPerHour > 0 ? capMetrics.capturesPerHour : metrics.capturesPerHour;
     return {
       paused: config.paused,
       lastNote: state.lastNote,
@@ -456,6 +482,12 @@ export function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.
           ? '🏥 Centro Pokémon'
           : 'Fora de hunt',
       xpPerHour: metrics.xpPerHour > 0 ? formatCompactPt(metrics.xpPerHour) : '—',
+      capturesPerHour:
+        liveCapRate > 0
+          ? `${formatRatePerHour(liveCapRate)} (${capMetrics.totalCaptures})`
+          : capMetrics.totalCaptures > 0
+            ? `${capMetrics.totalCaptures} cap.`
+            : '—',
       targetSummary:
         config.capture.targetModeEnabled && config.capture.targetSpecies.trim()
           ? `${config.capture.targetSpecies.trim()} (${config.capture.targetCapturedCount}/${config.capture.targetGoalCount})`

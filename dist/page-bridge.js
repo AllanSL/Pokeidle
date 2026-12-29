@@ -166,6 +166,9 @@
     huntsLiberadas: [],
     lockedIds: new Set(),
     pokemons: new Map(),
+    balls: {},
+    ballCatalog: [],
+    fieldMobs: new Map(),
   };
 
   const isGameWsUrl = (rawUrl) => {
@@ -251,6 +254,27 @@
     return out;
   };
 
+  const getActiveCaidos = (now = Date.now()) => {
+    const out = [];
+    for (const [slot, mob] of gameState.fieldMobs.entries()) {
+      if (!mob || !mob.morto || mob.chefeTorre) continue;
+      const resta = (mob.expiraEm || 0) - now;
+      if (resta <= 0) {
+        gameState.fieldMobs.delete(slot);
+        continue;
+      }
+      out.push({
+        slot: mob.slot,
+        nome: mob.nome || '',
+        level: Number(mob.level) || 1,
+        shiny: Boolean(mob.shiny),
+        expiraEm: mob.expiraEm,
+        resta,
+      });
+    }
+    return out.sort((a, b) => a.resta - b.resta);
+  };
+
   const emitState = (includeHunts = false) => {
     const hpInfo = computeTeamHpSummary();
     const { teamDetails, collectionDetails, boxBestBySpecies, boxSameSpeciesCandidates } = buildTeamAndBoxBest();
@@ -273,10 +297,15 @@
       collectionDetails,
       boxBestBySpecies,
       boxSameSpeciesCandidates,
+      balls: { ...gameState.balls },
+      caidos: getActiveCaidos(),
       queue: getQueueSnapshot(),
     };
     if (includeHunts && huntsCatalog.length > 0) {
       payload.hunts = huntsCatalog;
+    }
+    if (includeHunts && gameState.ballCatalog.length > 0) {
+      payload.ballCatalog = gameState.ballCatalog;
     }
     if (includeHunts || pokemonsMetaDirty) {
       payload.pokemonMeta = buildAllPokemonMeta();
@@ -697,6 +726,9 @@
     if (Array.isArray(patch.automation?.pokemonTravado)) {
       gameState.lockedIds = new Set(patch.automation.pokemonTravado.map(String));
     }
+    if (patch.balls && typeof patch.balls === 'object') {
+      gameState.balls = { ...gameState.balls, ...patch.balls };
+    }
 
     if (Array.isArray(patch.pokemons)) {
       gameState.pokemons = new Map();
@@ -721,7 +753,45 @@
     }
   };
 
-  const TYPE_RE = /"t"\s*:\s*"(welcome|estado|batalha|erro)"/;
+  const TYPE_RE = /"t"\s*:\s*"(welcome|estado|batalha|erro|campo\.init|campo)"/;
+
+  const applyFieldMobsDelta = (msg, reset = false) => {
+    const now = Date.now();
+    if (reset) {
+      gameState.fieldMobs.clear();
+    }
+    let caidosChanged = reset;
+    if (Array.isArray(msg.mobs)) {
+      for (const b of msg.mobs) {
+        if (!b || b.s == null) continue;
+        const slot = b.s;
+        let mob = gameState.fieldMobs.get(slot);
+        if (!mob) {
+          mob = { slot, nome: '', level: 1, shiny: false, chefeTorre: false, morto: false, expiraEm: 0 };
+          gameState.fieldMobs.set(slot, mob);
+        }
+        const wasDead = mob.morto;
+        if (b.n !== undefined) mob.nome = String(b.n);
+        if (b.nv !== undefined) mob.level = Number(b.nv) || mob.level;
+        if (b.sh !== undefined) mob.shiny = Boolean(b.sh);
+        if (b.ch !== undefined) mob.chefeTorre = Boolean(b.ch);
+        if (b.x !== undefined) mob.morto = Boolean(b.x);
+        if (b.xr !== undefined) mob.expiraEm = now + (Number(b.xr) || 0);
+        if (mob.morto && (!wasDead || b.xr !== undefined)) {
+          if (!mob.expiraEm) mob.expiraEm = now + 30_000;
+          caidosChanged = true;
+        }
+      }
+    }
+    if (Array.isArray(msg.fora)) {
+      for (const slot of msg.fora) {
+        const prev = gameState.fieldMobs.get(slot);
+        if (prev?.morto) caidosChanged = true;
+        gameState.fieldMobs.delete(slot);
+      }
+    }
+    return caidosChanged;
+  };
 
   const handleMessage = (raw) => {
     if (typeof raw !== 'string' || raw.charCodeAt(0) !== 123) return;
@@ -736,6 +806,11 @@
     }
 
     if (msg.t === 'welcome') {
+      if (Array.isArray(msg.catalogoBolas)) {
+        gameState.ballCatalog = msg.catalogoBolas
+          .filter((b) => b && b.id != null)
+          .map((b) => ({ id: Number(b.id), nome: String(b.nome || '') }));
+      }
       if (Array.isArray(msg.hunts)) {
         huntsCatalog = msg.hunts
           .filter((h) => h && h.slug)
@@ -762,6 +837,19 @@
       mergeEstado(msg.estado || {}, false);
       emitState(false);
       if (queue) stepQueue();
+      return;
+    }
+
+    if (msg.t === 'campo.init') {
+      applyFieldMobsDelta(msg, true);
+      emitState(false);
+      return;
+    }
+
+    if (msg.t === 'campo') {
+      if (applyFieldMobsDelta(msg, false)) {
+        emitState(false);
+      }
       return;
     }
 
@@ -915,6 +1003,11 @@
       const para = String(req.para || 'depot');
       const ok = sendToGameWs({ t: 'colecao.mover', pokemonId: req.pokemonId, para });
       emitToContent('__pih_cmd_ack', { cmd: 'colecao.mover', pokemonId: req.pokemonId, para, ok });
+    } else if (req.cmd === 'ball.throw' && req.ballId != null && req.slot != null) {
+      const ballId = Number(req.ballId);
+      const slot = Number(req.slot);
+      const ok = sendToGameWs({ t: 'ball.throw', ballId, slot });
+      emitToContent('__pih_cmd_ack', { cmd: 'ball.throw', ballId, slot, ok });
     }
   });
 })();
