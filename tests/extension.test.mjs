@@ -33,7 +33,7 @@ import {
 } from '../src/modules/hunt-advisor.js';
 import { ratePokemonStats, compareWithBoxBest, meetsMinRank, compareTwoPokemons, diagnosePokemon } from '../src/modules/pokemon-rater.js';
 import { planDuplicateStorage, planBoxUpgradesForTeam } from '../src/modules/duplicate-keeper.js';
-import { syncGameOverlays } from '../src/ui/game-overlays.js';
+import { syncGameOverlays, parseCardStatsFromText } from '../src/ui/game-overlays.js';
 import { createDomHelpers } from '../src/dom/readers.js';
 
 test('utils: parseNumber, parseLevel e extração de espécie de caídos', () => {
@@ -275,7 +275,7 @@ test('Treino de Equipe & Telemetria & Bundles dist/*', () => {
   assert.ok(selectRecoveryCandidate([{ regionName: 'Rota 1', areaLevel: 3, title: 'Pidgey', labelText: 'Nv 3', signature: 'r1' }], { pokeLevel: 5 }));
 
   const manifest = JSON.parse(fs.readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
-  assert.equal(manifest.version, '1.15.2');
+  assert.equal(manifest.version, '1.16.4');
 
   for (const rel of ['dist/page-bridge.js', 'dist/content-early.js', 'dist/content.js', 'dist/pokeidle-companion.user.js']) {
     const code = fs.readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8');
@@ -584,6 +584,20 @@ test('Avaliador de Rank/IV: classifica S+ até D e detecta exemplar melhor guard
   const tip = compareWithBoxBest({ id: 2, iv: 39, nota: 0.95 }, bomNoBox);
   assert.ok(tip, 'Deve avisar que existe um Magikarp muito melhor no Box');
   assert.equal(tip.rank, 'S');
+
+  // Regressão Number(null) === 0: quando iv é null mas ivs individuais existem, deve somar os 6 IVs (nunca 0%!)
+  const dratiniNullIv = ratePokemonStats({
+    id: 5,
+    nome: 'Dratini',
+    iv: null,
+    ivs: { hp: 16, atk: 18, def: 15, spAtk: 17, spDef: 16, speed: 16 }, // soma = 98 (53%)
+    potencia: 2,
+    qualidade: 1.57,
+    nota: 2.253,
+  });
+  assert.equal(dratiniNullIv.ivTotal, 98);
+  assert.equal(dratiniNullIv.ivPct, 53);
+  assert.equal(dratiniNullIv.rank, 'A');
 });
 
 test('Captura por Alvo com Rank Mínimo: ignora Rank C e só para quando capturar Rank >= A', async () => {
@@ -976,8 +990,8 @@ test('Selos de Rank na Box/Depósito: injeta badge de Rank em cards com data-id 
   });
 
   assert.equal(createdBadges.length, 2, 'Deve criar exatamente 2 selos (sem duplicar no botão filho com mesmo data-id)');
-  assert.equal(createdBadges[0].textContent, 'S+');
-  assert.equal(createdBadges[1].textContent, 'D');
+  assert.equal(createdBadges[0].textContent, 'Rank S+');
+  assert.equal(createdBadges[1].textContent, 'Rank D');
   assert.equal(cardS.style.position, 'relative');
 });
 
@@ -1233,4 +1247,130 @@ test('Desistir do Combate instantâneo: clica no botão Desistir, interrompe esp
   );
   // Encerra a fila limpando o interval
   ws.receiveServerFrame({ t: 'estado', estado: { huntSlug: 'rota-25' } });
+});
+
+test('Selos de Rank no Market (Comprar/Vender): lê P / IV / Q / N direto dos cards (mesmo sem espaços ou classe .modal) e aplica Rank S+..D', () => {
+  // Testa inclusive texto colado sem espaços entre spans (como ocorre em textContent real do navegador!)
+  const smushed = parseCardStatsFromText('PoliwhirlNv 71 · DepotP1IV 106Q 1,474N 2,449117Vender');
+  assert.deepEqual(smushed, { iv: 106, potencia: 1, qualidade: 1.474, nota: 2.449 });
+
+  const staryuTop = parseCardStatsFromText('Staryu Nv 20 · Depot P2 IV 126 Q 1,456 N 2,577 815 Vender');
+  assert.deepEqual(staryuTop, { iv: 126, potencia: 2, qualidade: 1.456, nota: 2.577 });
+
+  const weak = parseCardStatsFromText('Staryu Nv 20 · Depot P1 IV 68 Q 1,012 N 0,574 566 Vender');
+  assert.deepEqual(weak, { iv: 68, potencia: 1, qualidade: 1.012, nota: 0.574 });
+
+  const createdBadges = [];
+  const makeNode = (text = '', parent = null) => {
+    const children = [];
+    const node = {
+      dataset: {},
+      style: {},
+      parentElement: parent,
+      children,
+      className: '',
+      textContent: text,
+      title: '',
+      isConnected: true,
+      offsetParent: {},
+      getAttribute: () => null,
+      closest: () => null,
+      contains: (other) => {
+        if (other === node) return true;
+        return children.some((c) => c === other || (typeof c.contains === 'function' && c.contains(other)));
+      },
+      querySelector: (sel) => {
+        if (sel.includes('data-pih-slot')) return children.find((c) => c.dataset?.pihSlot) || null;
+        return null;
+      },
+      appendChild: (c) => {
+        c.parentElement = node;
+        children.push(c);
+        return c;
+      },
+      remove: () => {},
+    };
+    if (parent) parent.children.push(node);
+    return node;
+  };
+
+  // Simula Market renderizado fora de .modal-caixa, com pills N X,XXX separados dentro de cada card
+  const body = makeNode('');
+  const gridWrapper = makeNode('', body);
+  const card1 = makeNode('Staryu Nv 20 · Depot P2 IV 126 Q 1,456 N 2,577 815 Vender', gridWrapper);
+  const pill1 = makeNode('N 2,577', card1);
+  const card2 = makeNode('Staryu Nv 20 · Depot P1 IV 68 Q 1,012 N 0,574 566 Vender', gridWrapper);
+  const pill2 = makeNode('N 0,574', card2);
+  body.querySelectorAll = () => [gridWrapper, card1, pill1, card2, pill2];
+
+  const fakeDoc = {
+    head: makeNode(),
+    body,
+    getElementById: () => null,
+    createElement: (tag) => {
+      const el = makeNode();
+      el.tagName = tag.toUpperCase();
+      if (tag === 'span') createdBadges.push(el);
+      return el;
+    },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  const fakeWin = {
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', position: 'static' }),
+  };
+
+  syncGameOverlays({
+    config: { extras: { showInlineBadges: true }, grind: { focusMode: 'xp' } },
+    state: { bridge: { teamDetails: [], boxBestBySpecies: {}, pokemonMeta: {} } },
+    dom: createDomHelpers(fakeDoc, fakeWin),
+  });
+
+  assert.equal(createdBadges.length, 2, 'Deve injetar selo apenas nos 2 cards individuais (não no grid wrapper)');
+  assert.equal(createdBadges[0].textContent, 'Rank S');
+  assert.equal(createdBadges[1].textContent, 'Rank D');
+  assert.equal(createdBadges[0].parentElement, card1);
+  assert.equal(createdBadges[1].parentElement, card2);
+
+  // Regressão: Market com APENAS 1 card (ex: 1 Poliwhirl) NÃO pode subir e colar o selo no cabeçalho do modal!
+  const singleBadges = [];
+  const modalOuter = makeNode('', null);
+  modalOuter.getBoundingClientRect = () => ({ width: 900, height: 700 });
+  const marketBody = makeNode('', modalOuter);
+  marketBody.getBoundingClientRect = () => ({ width: 860, height: 600 });
+  const singleCard = makeNode('Poliwhirl Nv 71 · Depot P1 IV 106 Q 1,474 N 2,449 117 Vender', marketBody);
+  singleCard.getBoundingClientRect = () => ({ width: 185, height: 265 });
+  const singleStats = makeNode('P1 IV 106 Q 1,474 N 2,449', singleCard);
+  singleStats.getBoundingClientRect = () => ({ width: 160, height: 48 });
+  const singlePill = makeNode('N 2,449', singleStats);
+  singleCard.querySelector = (sel) => {
+    if (sel.includes('data-pih-slot')) return singleCard.children.find((c) => c.dataset?.pihSlot) || null;
+    if (sel.includes('img')) return { tagName: 'IMG' };
+    return null;
+  };
+  modalOuter.querySelectorAll = () => [marketBody, singleCard, singleStats, singlePill];
+
+  const singleDoc = {
+    head: makeNode(),
+    body: modalOuter,
+    getElementById: () => null,
+    createElement: (tag) => {
+      const el = makeNode();
+      el.tagName = tag.toUpperCase();
+      if (tag === 'span') singleBadges.push(el);
+      return el;
+    },
+    querySelector: () => null,
+    querySelectorAll: (sel) => (sel.includes('.modal-caixa') ? [modalOuter, marketBody] : []),
+  };
+
+  syncGameOverlays({
+    config: { extras: { showInlineBadges: true }, grind: { focusMode: 'xp' } },
+    state: { bridge: { teamDetails: [], boxBestBySpecies: {}, pokemonMeta: {} } },
+    dom: createDomHelpers(singleDoc, fakeWin),
+  });
+
+  assert.equal(singleBadges.length, 1, 'Deve criar exatamente 1 selo mesmo com modal aninhado e apenas 1 card');
+  assert.equal(singleBadges[0].parentElement, singleCard, 'O selo DEVE ficar dentro do card do Poliwhirl, nunca no cabeçalho do Market!');
+  assert.equal(singleBadges[0].textContent, 'Rank S');
 });
