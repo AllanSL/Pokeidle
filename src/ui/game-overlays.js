@@ -221,14 +221,23 @@ export function parseCardStatsFromText(rawText) {
   return { iv, potencia, qualidade, nota };
 }
 
-function placeCornerBadge(doc, dom, el, rated, pk) {
+function placeCornerBadge(doc, dom, el, rated, pk, { inlineHost = null } = {}) {
+  const tooltip = buildTooltip(rated, null, pk);
+  // Em linhas horizontais baixas (ex: painel CAPTURAS), insere inline logo após o pill "N X,XXX" para nunca sobrepor P/IV!
+  if (inlineHost) {
+    upsertBadge(doc, inlineHost, 'box-rank', {
+      text: `Rank ${rated.rank}`,
+      cls: rated.tierClass,
+      title: tooltip,
+    });
+    return;
+  }
   try {
     const pos = dom.win?.getComputedStyle?.(el)?.position;
     if (!pos || pos === 'static') el.style.position = 'relative';
   } catch {
     // ignore
   }
-  const tooltip = buildTooltip(rated, null, pk);
   upsertBadge(doc, el, 'box-rank', {
     text: `Rank ${rated.rank}`,
     cls: `${rated.tierClass} pih-box-corner`,
@@ -379,7 +388,17 @@ function syncBoxModalBadges(ctx, doc, reSync) {
       const rated = ratePokemonStats(bestCard.parsed);
       if (!rated || rated.score == null) continue;
       badgedCards.add(bestCard.el);
-      placeCornerBadge(doc, dom, bestCard.el, rated, bestCard.parsed);
+
+      let isHorizontalRow = false;
+      if (typeof bestCard.el.getBoundingClientRect === 'function') {
+        const r = bestCard.el.getBoundingClientRect();
+        if (r && r.height > 0 && r.height <= 115 && r.width > r.height * 1.8) {
+          isHorizontalRow = true;
+        }
+      }
+      placeCornerBadge(doc, dom, bestCard.el, rated, bestCard.parsed, {
+        inlineHost: isHorizontalRow ? pill.parentElement : null,
+      });
     }
   }
 
