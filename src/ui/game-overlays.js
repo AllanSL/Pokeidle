@@ -144,8 +144,6 @@ export function clearGameOverlays(doc) {
   try {
     doc.querySelectorAll(`.${BADGE_CLASS}`).forEach((el) => el.remove());
     doc.getElementById(INLINE_STYLE_ID)?.remove();
-    // 4) Selos de Rank dentro de modais abertos (Box / Depósito / Coleção / Mochila)
-    syncBoxModalBadges(ctx, doc, reSync);
   } finally {
     isMutating = false;
   }

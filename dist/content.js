@@ -1,12 +1,12 @@
 /**
- * PokeIdle Companion — Grind & QoL v1.19.1
+ * PokeIdle Companion — Grind & QoL v1.20.1
  * Gerado automaticamente por src/build.mjs
  */
 (() => {
   'use strict';
 
 // --- src/core/constants.js ---
-const VERSION = '1.19.1';const HUD_HOST_ID = 'pih-companion-root';const ECO_STYLE_ID = 'pih-companion-eco-style';const STORAGE_KEYS = {
+const VERSION = '1.20.1';const HUD_HOST_ID = 'pih-companion-root';const ECO_STYLE_ID = 'pih-companion-eco-style';const STORAGE_KEYS = {
   CONFIG: 'pih_companion_config_v1',
   LAST_HUNT: 'pih_companion_last_hunt_v1',
   BENCHMARKS: 'pih_companion_benchmarks_v1',
@@ -204,6 +204,11 @@ const VERSION = '1.19.1';const HUD_HOST_ID = 'pih-companion-root';const ECO_ST
     targetCapturedCount: 0,
     targetMinRank: 'any', // 'any' | 'B' | 'A' | 'S' | 'S+'
     targetOnComplete: 'stop_capture', // 'stop_capture' | 'pause_all' | 'go_center'
+    autoBuyEnabled: false,
+    autoBuyBall: 'pref', // 'pref' | 'poke' | 'great' | 'super' | 'ultra'
+    autoBuyMinStock: 50,
+    autoBuyTargetStock: 200,
+    autoBuyMinGoldReserve: 0,
   },
   team: {
     rotationMode: 'off', // 'off' | 'equilibrar' | 'sazonal' | 'meta_nivel'
@@ -434,8 +439,7 @@ function deepMerge(defaults, saved) {
     }
   }
   return out;
-}
-function createStorage(win = globalThis.window) {
+}function createStorage(win = globalThis.window) {
   const ls = win?.localStorage;
 
   const getRaw = (key) => {
@@ -969,23 +973,19 @@ const computeMaxSafeLevel = (trainerLv, pokeLv, margin = 2) => {
   const t = Number.isFinite(trainerLv) ? trainerLv : p;
   const m = Number.isFinite(margin) ? margin : 0;
   return Math.max(1, Math.min(t, p + m));
-};
-const getMarkerSignature = (btn, regionName) => {
+};const getMarkerSignature = (btn, regionName) => {
   const left = btn.style?.left || '';
   const top = btn.style?.top || '';
   const title = btn.getAttribute?.('title') || btn.getAttribute?.('aria-label') || '';
   const level = parseLevel(btn.textContent) ?? 0;
   return `${regionName}::${level}::${left},${top}::${title}`;
-};
-const isTravelConfirmText = (txt) => {
+};const isTravelConfirmText = (txt) => {
   const t = normalizeText(txt);
   return t === 'ir' || t.includes('viajar') || t.includes('cacar') || t.includes('entrar');
-};
-const isMapModalOpen = (dom) => {
+};const isMapModalOpen = (dom) => {
   const modal = dom.getVisibleModal();
   return Boolean(modal && dom.$(SEL.mapBar, modal));
-};
-function findMapOpenButton(dom) {
+};function findMapOpenButton(dom) {
   const byId = dom.$('#btn-mapa');
   if (byId && dom.isInteractable(byId)) return byId;
   return (
@@ -993,8 +993,7 @@ function findMapOpenButton(dom) {
     dom.findMenuButtonByImg('mapa') ||
     dom.findClickableByText('Mapa')
   );
-}
-async function openMapModal(ctx) {
+}async function openMapModal(ctx) {
   const { dom, isAlive } = ctx;
   if (isMapModalOpen(dom)) return dom.getVisibleModal();
   if (dom.getVisibleModal()) await dom.closeActiveModal();
@@ -1006,16 +1005,14 @@ async function openMapModal(ctx) {
   const modal = await dom.waitFor(() => (isMapModalOpen(dom) ? dom.getVisibleModal() : null), 3600, 90, isAlive);
   if (modal) await dom.sleep(dom.randomDelay(200, 320));
   return modal;
-}
-async function ensureMapViewMode(dom, modal, modeLabel = 'MAPA') {
+}async function ensureMapViewMode(dom, modal, modeLabel = 'MAPA') {
   const btns = dom.$$(SEL.mapViewModeBtns, modal);
   const target = btns.find((b) => normalizeText(b.textContent) === normalizeText(modeLabel));
   if (target && !target.classList.contains('on') && dom.isInteractable(target)) {
     target.click();
     await dom.sleep(dom.randomDelay(180, 280));
   }
-}
-async function applyMapFilters(
+}async function applyMapFilters(
   ctx,
   modal,
   { pokemonTypes = [], useTypeAdvantage = false, onlyUnlocked = true, pokedexFilter = null } = {}
@@ -1108,8 +1105,7 @@ async function applyMapFilters(
       }
     }
   }
-}
-async function collectMapCandidates(
+}async function collectMapCandidates(
   ctx,
   modal,
   { poke = null, maxLevelOverride = null, useTypeAdvantage = false, pokedexFilter = null, ascending = false } = {}
@@ -1158,8 +1154,7 @@ async function collectMapCandidates(
 
   candidates.sort((a, b) => (ascending ? a.areaLevel - b.areaLevel : b.areaLevel - a.areaLevel));
   return candidates;
-}
-async function travelToCandidate(ctx, meta) {
+}async function travelToCandidate(ctx, meta) {
   const { config, state, dom, isAlive } = ctx;
   if (!meta) return false;
   if (config.capture.shinyGuard && state.shinyOnScreen) return false;
@@ -1260,9 +1255,7 @@ function isCatalogHuntUnlocked(hunt, trainerLevel = 0, unlockedSlugs = []) {
 let speciesCachePromise = null;
 let speciesMapById = new Map();
 let speciesMapByName = new Map();
-let speciesParentOf = new Set();
-const CATCH_STAGE_FACTOR = Object.freeze({ 20: 2.8669, 40: 3.5745, 100: 4.4681 });
-const BRANCHED_EVOLUTIONS = Object.freeze({
+let speciesParentOf = new Set();const CATCH_STAGE_FACTOR = Object.freeze({ 20: 2.8669, 40: 3.5745, 100: 4.4681 });const BRANCHED_EVOLUTIONS = Object.freeze({
   44: [45, 182], // Gloom -> Vileplume / Bellossom
   61: [62, 186], // Poliwhirl -> Poliwrath / Politoed
   79: [80, 199], // Slowpoke -> Slowbro / Slowking
@@ -1273,8 +1266,7 @@ const BRANCHED_EVOLUTIONS = Object.freeze({
   290: [291, 292], // Nincada
   361: [362, 478], // Snorunt
   366: [367, 368], // Clamperl
-});
-const CATCH_BALL_DEFS = Object.freeze([
+});const CATCH_BALL_DEFS = Object.freeze([
   { ballId: 1, key: 'poke', short: 'P', dot: '🔴', label: 'Poké Ball', eff: 1 },
   { ballId: 2, key: 'great', short: 'G', dot: '🔵', label: 'Great Ball', eff: 2 },
   { ballId: 3, key: 'super', short: 'S', dot: '🟢', label: 'Super Ball', eff: 3 },
@@ -1285,17 +1277,14 @@ const CATCH_BALL_DEFS = Object.freeze([
 /**
  * Carrega o catálogo estático de espécies do próprio domínio do jogo (/assets/creatures.json)
  * apenas 1 vez por sessão para obter os tipos reais (type1/type2) de cada Pokémon das hunts.
- */
-function getSpeciesCatalogSize() {
+ */function getSpeciesCatalogSize() {
   return speciesMapById.size;
-}
-function getSpeciesRarity(speciesId, name = '') {
+}function getSpeciesRarity(speciesId, name = '') {
   const byId = speciesId != null ? speciesMapById.get(Number(speciesId)) : null;
   if (byId?.rarity) return byId.rarity;
   const byName = name ? speciesMapByName.get(normalizeText(name)) : null;
   return byName?.rarity || '';
-}
-async function loadSpeciesTypeCatalog(fetchFn = globalThis.fetch) {
+}async function loadSpeciesTypeCatalog(fetchFn = globalThis.fetch) {
   if (speciesMapById.size > 0) {
     return { byId: speciesMapById, byName: speciesMapByName };
   }
@@ -1359,8 +1348,7 @@ async function loadSpeciesTypeCatalog(fetchFn = globalThis.fetch) {
 /**
  * Calcula o multiplicador de ataque oficial do pokeidle.io (HUNT_AMP: 0, 0.167, 0.333, 1, 2.5, 5.5)
  * considerando o melhor tipo ofensivo do atacante contra os tipos do defensor.
- */
-function calcMatchupAmp(attackerTypes, defenderTypes) {
+ */function calcMatchupAmp(attackerTypes, defenderTypes) {
   const atks = (attackerTypes || []).map(canonicalizeType).filter(Boolean);
   const defs = (defenderTypes || []).map(canonicalizeType).filter(Boolean);
   if (atks.length === 0 || defs.length === 0) return 1;
@@ -1384,8 +1372,7 @@ function calcMatchupAmp(attackerTypes, defenderTypes) {
  * - offMult: média ponderada do multiplicador de dano que o seu Pokémon causa nos selvagens da hunt
  * - defMult: média ponderada do dano que os selvagens causam no seu Pokémon
  * - score: pontuação combinando XP base do nível × velocidade de abate (offMult) ÷ risco defensivo (defMult)
- */
-function evaluateHuntForPokemon(
+ */function evaluateHuntForPokemon(
   hunt,
   poke,
   { byId = speciesMapById, byName = speciesMapByName, focusMode = 'xp', preferTypeAdvantage = true } = {}
@@ -1464,8 +1451,7 @@ function evaluateHuntForPokemon(
 
 /**
  * Ranqueia todas as hunts liberadas para o Pokémon ativo (da melhor para a pior).
- */
-function rankHuntsForPokemon(
+ */function rankHuntsForPokemon(
   hunts,
   poke,
   {
@@ -1504,8 +1490,7 @@ function rankHuntsForPokemon(
 /**
  * Lista todas as espécies disponíveis nas hunts liberadas, ordenadas alfabeticamente,
  * associando cada espécie à melhor rota liberada onde ela aparece (maior peso de spawn).
- */
-function listCatchableTargetSpecies(hunts, { trainerLevel = 1, unlockedSlugs = [] } = {}) {
+ */function listCatchableTargetSpecies(hunts, { trainerLevel = 1, unlockedSlugs = [] } = {}) {
   const list = Array.isArray(hunts) ? hunts : [];
   const safeTrainerLv = Math.max(1, Number(trainerLevel) || 1);
   const bySpecies = new Map();
@@ -1551,8 +1536,7 @@ function listCatchableTargetSpecies(hunts, { trainerLevel = 1, unlockedSlugs = [
 
 /**
  * Encontra a melhor hunt liberada onde uma espécie-alvo aparece.
- */
-function findHuntForTargetSpecies(
+ */function findHuntForTargetSpecies(
   targetSpecies,
   hunts,
   { trainerLevel = 1, unlockedSlugs = [] } = {}
@@ -1570,8 +1554,7 @@ function findHuntForTargetSpecies(
  * para uma espécie, seguindo a fórmula oficial do pokeidle.io:
  *   base = 0.0075 * (eficiência / fatorEstágio) * 1.4
  *   chance = min(0.10, max(0.003, base) * boost)
- */
-function calculateSpeciesCatchChances(
+ */function calculateSpeciesCatchChances(
   speciesId,
   speciesName = '',
   { boost = 1, byId = speciesMapById, byName = speciesMapByName, parentOf = speciesParentOf } = {}
@@ -1641,8 +1624,7 @@ function calculateSpeciesCatchChances(
 
 /**
  * Retorna a lista de espécies da hunt atual com suas chances exatas de captura por Pokébola.
- */
-function getHuntCatchChances(
+ */function getHuntCatchChances(
   huntObj,
   { boost = 1, byId = speciesMapById, byName = speciesMapByName, parentOf = speciesParentOf } = {}
 ) {
@@ -1684,9 +1666,7 @@ function getHuntCatchChances(
 }
 
 // --- src/modules/pokemon-rater.js ---
-const MAX_TOTAL_IV = 186; // 6 stats × 31
-const RANK_ORDER = ['D', 'C', 'B', 'A', 'S', 'S+'];
-function meetsMinRank(actualRank, minRank) {
+const MAX_TOTAL_IV = 186; // 6 stats × 31const RANK_ORDER = ['D', 'C', 'B', 'A', 'S', 'S+'];function meetsMinRank(actualRank, minRank) {
   if (!minRank || minRank === 'any') return true;
   const aIdx = RANK_ORDER.indexOf(actualRank);
   const mIdx = RANK_ORDER.indexOf(minRank);
@@ -1697,8 +1677,7 @@ function meetsMinRank(actualRank, minRank) {
 
 /**
  * Extrai a soma total de IVs (0..186) e os 6 IVs individuais quando disponíveis.
- */
-function extractIvSummary(pk) {
+ */function extractIvSummary(pk) {
   if (!pk || typeof pk !== 'object') {
     return { total: null, pct: null, breakdown: null };
   }
@@ -1729,8 +1708,7 @@ function extractIvSummary(pk) {
 /**
  * Calcula uma pontuação composta (0..100) e um Rank (S+, S, A, B, C, D) para o Pokémon.
  * Usa a Nota oficial do jogo (`nota`) quando disponível, combinada com IV% (0..186), Qualidade (Q) e Potência (P).
- */
-function ratePokemonStats(pk) {
+ */function ratePokemonStats(pk) {
   if (!pk || typeof pk !== 'object') return null;
 
   const { total: ivTotal, pct: ivPct, breakdown } = extractIvSummary(pk);
@@ -1812,8 +1790,7 @@ function ratePokemonStats(pk) {
 /**
  * Compara um Pokémon do time com o melhor exemplar da mesma espécie guardado no Box.
  * Retorna mensagem de alerta se houver um exemplar claramente superior no Box.
- */
-function compareWithBoxBest(teamPk, boxBest) {
+ */function compareWithBoxBest(teamPk, boxBest) {
   if (!teamPk || !boxBest || String(teamPk.id) === String(boxBest.id)) return null;
   const cur = ratePokemonStats(teamPk);
   const best = ratePokemonStats(boxBest);
@@ -1842,8 +1819,7 @@ function compareWithBoxBest(teamPk, boxBest) {
 
 /**
  * Compara dois Pokémon lado a lado (Nota, Rank, IV Total, 6 IVs individuais, Potência, Qualidade e Nível).
- */
-function compareTwoPokemons(pkA, pkB) {
+ */function compareTwoPokemons(pkA, pkB) {
   if (!pkA || !pkB) return null;
   const rA = ratePokemonStats(pkA);
   const rB = ratePokemonStats(pkB);
@@ -1930,8 +1906,7 @@ function compareTwoPokemons(pkA, pkB) {
 /**
  * Gera um diagnóstico claro em português explicando POR QUE um Pokémon é bom ou fraco
  * (destacando Potência, Qualidade, IVs e melhores/piores atributos individuais).
- */
-function diagnosePokemon(pk) {
+ */function diagnosePokemon(pk) {
   const rated = ratePokemonStats(pk);
   const reasons = [];
 
@@ -2012,8 +1987,7 @@ function shouldRetreatToSaferRoute(wipeTimestamps, nowMs, maxWipes = 2, windowMi
  * - retorno exato para a última hunt (`lastSlug`)
  * - recuo automático para uma rota mais fraca após wipes repetidos (`retreat: true`)
  * - fallback para a melhor hunt segura do catálogo se nenhuma anterior for conhecida
- */
-function selectRecoverySlugFromCatalog(
+ */function selectRecoverySlugFromCatalog(
   hunts,
   {
     trainerLevel = 1,
@@ -2069,8 +2043,7 @@ function selectRecoverySlugFromCatalog(
   // Sem histórico: escolhe a hunt liberada mais alta até o nível do Pokémon ativo
   const safePool = unlocked.filter((h) => h.nivel <= safePokeLv);
   return safePool[0] || unlocked[unlocked.length - 1];
-}
-function selectRecoveryCandidate(candidates, { lastHunt, lastMeta, pokeLevel, retreat = false } = {}) {
+}function selectRecoveryCandidate(candidates, { lastHunt, lastMeta, pokeLevel, retreat = false } = {}) {
   if (!Array.isArray(candidates) || candidates.length === 0) return null;
   const safePokeLv = Number.isFinite(pokeLevel) ? pokeLevel : 1;
 
@@ -2110,8 +2083,7 @@ function selectRecoveryCandidate(candidates, { lastHunt, lastMeta, pokeLevel, re
 
   const safeForPoke = candidates.filter((c) => c.areaLevel <= safePokeLv);
   return safeForPoke[0] || candidates[candidates.length - 1];
-}
-async function healTeamAtCenter(ctx) {
+}async function healTeamAtCenter(ctx) {
   const { config, state, dom } = ctx;
   if (!config.centerRecovery.autoHealClick) return false;
 
@@ -2149,16 +2121,14 @@ async function healTeamAtCenter(ctx) {
   }
 
   return false;
-}
-function ensureNativeAutoReturnCheckbox(ctx) {
+}function ensureNativeAutoReturnCheckbox(ctx) {
   const { config, dom } = ctx;
   if (!config.centerRecovery.keepNativeAutoReturn) return;
   const chk = dom.$(SEL.autoVoltarHuntChk);
   if (chk && chk.checked === false && dom.isInteractable(chk)) {
     chk.click();
   }
-}
-async function tickCenterRecovery(ctx, { immediate = false } = {}) {
+}async function tickCenterRecovery(ctx, { immediate = false } = {}) {
   const { config, state, dom } = ctx;
   if (!immediate && (config.paused || !config.centerRecovery.enabled)) {
     state.centerDetectedAt = null;
@@ -3089,6 +3059,7 @@ function selectBestBallInDom(ctx, targetBtn) {
   const inv = dom.getBallInventory();
   if (inv.total !== null && inv.total <= 0) {
     ctx.setNote('Sem Pokébolas no estoque!');
+    if (config.capture.autoBuyEnabled) tickAutoBuyBalls(ctx, { force: false });
     return;
   }
 
@@ -3267,6 +3238,7 @@ function selectBestBallInDom(ctx, targetBtn) {
   });
   if (ballId == null) {
     ctx.setNote('Sem Pokébolas no estoque!');
+    if (config.capture.autoBuyEnabled) tickAutoBuyBalls(ctx, { force: false });
     return false;
   }
 
@@ -3310,6 +3282,131 @@ function selectBestBallInDom(ctx, targetBtn) {
   }, waitMs);
 
   return true;
+}function resolveAutoBuyBallChoice(ctx) {
+  const { config, state, dom } = ctx || {};
+  const cap = config?.capture || {};
+  let key = cap.autoBuyBall || 'pref';
+  if (key === 'pref') {
+    const pref = cap.ballPref || 'auto';
+    if (pref === 'auto') {
+      const huntLv = dom?.getCurrentHunt?.()?.targetLevel ?? 1;
+      key = huntLv >= 25 ? 'ultra' : 'poke';
+    } else {
+      key = pref;
+    }
+  }
+  const matcher = BALL_MATCHERS.find((m) => m.key === key && m.key !== 'beast') || BALL_MATCHERS[0];
+  const catalog = Array.isArray(state?.bridge?.ballCatalog) ? state.bridge.ballCatalog : [];
+  const catEntry =
+    catalog.find((b) => {
+      const norm = normalizeText(b?.nome || '');
+      return norm.includes(matcher.token) || norm.includes(matcher.key);
+    }) ||
+    catalog.find((b) => Number(b?.id) === matcher.idx + 1) ||
+    null;
+
+  const id = catEntry ? Number(catEntry.id) : matcher.idx + 1;
+  const label = catEntry?.nome || matcher.label;
+  const priceGold = catEntry ? Number(catEntry.priceGold) || 0 : 0;
+  const compravel = catEntry ? Boolean(catEntry.compravel) : id >= 1 && id <= 4;
+
+  const bridgeBalls = state?.bridge?.balls || {};
+  let currentStock = null;
+  if (Object.keys(bridgeBalls).length > 0) {
+    currentStock = Number(bridgeBalls[id] ?? bridgeBalls[String(id)] ?? 0);
+  } else {
+    const inv = dom?.getBallInventory?.();
+    if (inv && Array.isArray(inv.counts) && inv.counts[matcher.idx] != null) {
+      currentStock = Number(inv.counts[matcher.idx]) || 0;
+    }
+  }
+
+  return { id, key: matcher.key, label, priceGold, compravel, currentStock };
+}function planAutoBuyBalls(ctx, { force = false } = {}) {
+  const { config, state, dom } = ctx || {};
+  const cap = config?.capture || {};
+  const ball = resolveAutoBuyBallChoice(ctx);
+
+  const minStock = Math.max(1, Math.floor(Number(cap.autoBuyMinStock) || 50));
+  const targetStock = Math.max(minStock, Math.min(50000, Math.floor(Number(cap.autoBuyTargetStock) || 200)));
+  const minReserve = Math.max(0, Math.floor(Number(cap.autoBuyMinGoldReserve) || 0));
+
+  if (!ball.compravel) {
+    return { shouldBuy: false, reason: 'not_buyable', ball };
+  }
+
+  if (!force && ball.currentStock !== null && ball.currentStock >= minStock) {
+    return { shouldBuy: false, reason: 'stock_ok', ball, targetStock };
+  }
+
+  const needed = ball.currentStock !== null ? Math.max(0, targetStock - ball.currentStock) : targetStock;
+  if (needed <= 0) {
+    return { shouldBuy: false, reason: 'target_reached', ball, targetStock };
+  }
+
+  const gold =
+    state?.bridge?.gold != null && Number.isFinite(Number(state.bridge.gold))
+      ? Number(state.bridge.gold)
+      : dom?.getTrainerInfo?.()?.gold ?? null;
+
+  let qty = Math.min(5000, needed);
+  if (ball.priceGold > 0 && gold != null) {
+    const spendable = Math.max(0, gold - minReserve);
+    const maxAffordable = Math.floor(spendable / ball.priceGold);
+    if (maxAffordable <= 0) {
+      return { shouldBuy: false, reason: 'no_gold', ball, gold, minReserve, targetStock };
+    }
+    qty = Math.min(qty, maxAffordable);
+  }
+
+  return {
+    shouldBuy: true,
+    reason: 'ok',
+    ball,
+    ballId: ball.id,
+    ballLabel: ball.label,
+    qty,
+    targetStock,
+    totalCost: ball.priceGold > 0 ? qty * ball.priceGold : 0,
+    currentStock: ball.currentStock,
+  };
+}function tickAutoBuyBalls(ctx, { force = false, now = Date.now() } = {}) {
+  const { config, state } = ctx || {};
+  if (!ctx?.isAlive?.()) return { bought: 0 };
+  if (!force && (config.paused || !config.capture.autoBuyEnabled)) return { bought: 0 };
+  if (!state.bridge?.socketReady) {
+    if (force) ctx.setNote('⚠️ Dê F5 no jogo (1x) para comprar Pokébolas pela ponte.');
+    return { bought: 0 };
+  }
+  if (!force && now - (state.lastAutoBuyBallAt || 0) < 12_000) return { bought: 0 };
+
+  const plan = planAutoBuyBalls(ctx, { force });
+  if (!plan.shouldBuy) {
+    if (force) {
+      if (plan.reason === 'no_gold') {
+        ctx.setNote(`Ouro insuficiente para comprar ${plan.ball.label} (respeitando reserva).`);
+      } else if (plan.reason === 'not_buyable') {
+        ctx.setNote(`${plan.ball.label} não é vendida por Ouro na loja.`);
+      } else if (plan.reason === 'target_reached') {
+        ctx.setNote(`Estoque de ${plan.ball.label} já atingiu o alvo (${plan.targetStock}).`);
+      } else {
+        ctx.setNote(`Estoque de ${plan.ball.label} já está suficiente.`);
+      }
+    }
+    return { bought: 0, reason: plan.reason };
+  }
+
+  state.lastAutoBuyBallAt = now;
+  ctx.sendBridgeCmd({ cmd: 'shop.buyBall', ballId: plan.ballId, qty: plan.qty });
+  if (state.stats) {
+    state.stats.ballsBought = (state.stats.ballsBought || 0) + plan.qty;
+  }
+
+  const costTxt = plan.totalCost > 0 ? ` (${formatCompactPt(plan.totalCost)} ouro)` : '';
+  ctx.pushEvent('ok', `🛒 Auto-compra: +${plan.qty}× ${plan.ballLabel}${costTxt}`);
+  ctx.setNote(`🛒 Comprando +${plan.qty}× ${plan.ballLabel}${costTxt}...`);
+  ctx.renderHud?.();
+  return { bought: plan.qty, ballId: plan.ballId, ballLabel: plan.ballLabel, totalCost: plan.totalCost };
 }function ensureCaptureObservers(ctx) {
   const { config, state, dom } = ctx;
   if (!ctx.isAlive()) return;
@@ -3373,8 +3470,7 @@ function selectBestBallInDom(ctx, targetBtn) {
  * - 'equilibrar': treina o Pokémon elegível de menor nível, mas resgata (troca pro mais forte) se o HP cair abaixo de rescueHpPct.
  * - 'sazonal': troca para o mais forte que possua o Tipo do Dia Sazonal.
  * - 'meta_nivel': treina o Pokémon ativo até atingir targetLevelCap, depois passa pro próximo abaixo da meta.
- */
-function chooseNextTeamPokemon(team, active, teamCfg, { trainerLevel = null, huntLevel = 1, dayType = null } = {}) {
+ */function chooseNextTeamPokemon(team, active, teamCfg, { trainerLevel = null, huntLevel = 1, dayType = null } = {}) {
   if (!Array.isArray(team) || team.length < 2 || !active) return null;
   const mode = teamCfg?.rotationMode || 'off';
   if (mode === 'off') return null;
@@ -3448,8 +3544,7 @@ function chooseNextTeamPokemon(team, active, teamCfg, { trainerLevel = null, hun
   }
 
   return null;
-}
-function evaluateEvolutionDialogRows(rows) {
+}function evaluateEvolutionDialogRows(rows) {
   if (!Array.isArray(rows) || rows.length === 0) {
     return { ok: false, reason: 'requisitos não visíveis' };
   }
@@ -3461,8 +3556,7 @@ function evaluateEvolutionDialogRows(rows) {
     return { ok: false, reason: `falta ${missing.map((m) => m.text).join(', ')}` };
   }
   return { ok: true, reason: '' };
-}
-function tickTeamRotation(ctx) {
+}function tickTeamRotation(ctx) {
   const { config, state, dom } = ctx;
   if (config.paused || config.team.rotationMode === 'off') return;
   if (state.modalLock || dom.isInSpecialArena()) return;
@@ -3492,8 +3586,7 @@ function tickTeamRotation(ctx) {
   state.stats.teamSwaps++;
   ctx.pushEvent('info', decision.reason);
   ctx.setNote(decision.reason);
-}
-async function tickAutoEvolve(ctx) {
+}async function tickAutoEvolve(ctx) {
   const { config, state, dom } = ctx;
   if (config.paused || !config.team.autoEvolve) return;
   if (state.modalLock || dom.getVisibleModal() || dom.isInSpecialArena() || state.shinyOnScreen) return;
@@ -3554,8 +3647,7 @@ async function tickAutoEvolve(ctx) {
 }
 
 // --- src/modules/duplicate-keeper.js ---
-const pauseMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const DUPLICATE_CRITERIA = {
+const pauseMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));const DUPLICATE_CRITERIA = {
   rank: 'Melhor Rank / Nota',
   iv: 'Maior IV (%)',
   level: 'Maior Nível',
@@ -3588,8 +3680,7 @@ function getMetricVector(pk, criterion) {
   }
   // default: 'rank'
   return [rankScore, nota, ivTotal, potencia, level];
-}
-function comparePokemonsByCriterion(a, b, criterion = 'rank') {
+}function comparePokemonsByCriterion(a, b, criterion = 'rank') {
   const va = getMetricVector(a, criterion);
   const vb = getMetricVector(b, criterion);
   for (let i = 0; i < va.length; i++) {
@@ -3609,8 +3700,7 @@ function formatMetricSummary(pk, criterion) {
 /**
  * Planeja quais Pokémon repetidos devem ser guardados (enviados ao Depósito),
  * mantendo sempre o(s) mais forte(s) conforme o critério escolhido.
- */
-function planDuplicateStorage({
+ */function planDuplicateStorage({
   teamDetails = [],
   collectionDetails = [],
   activeId = null,
@@ -3721,8 +3811,7 @@ function planDuplicateStorage({
     actions,
     totalDuplicates: actions.length,
   };
-}
-function getPendingDuplicateCount(ctx) {
+}function getPendingDuplicateCount(ctx) {
   const { config, state } = ctx;
   const plan = planDuplicateStorage({
     teamDetails: state.bridge?.teamDetails || [],
@@ -3736,8 +3825,7 @@ function getPendingDuplicateCount(ctx) {
     },
   });
   return plan.totalDuplicates;
-}
-async function runDuplicateStorage(ctx, { force = false } = {}) {
+}async function runDuplicateStorage(ctx, { force = false } = {}) {
   const { config, state, dom, sendBridgeCmd } = ctx;
   if (!state.alive) return { moved: 0 };
   if (!force && (config.paused || !config.team.autoStoreDuplicates)) return { moved: 0 };
@@ -3845,8 +3933,7 @@ async function runDuplicateStorage(ctx, { force = false } = {}) {
  * Planeja promoções automáticas da Box/Coleção para a Equipe:
  * para cada Pokémon na Equipe, verifica se existe um exemplar da MESMA espécie
  * fora da equipe (Box/Depósito/Coleção) estritamente mais forte segundo o critério escolhido.
- */
-function planBoxUpgradesForTeam({
+ */function planBoxUpgradesForTeam({
   teamDetails = [],
   boxCandidates = [],
   activeId = null,
@@ -3965,8 +4052,7 @@ function getActiveSkipBoxIds(state) {
     else map.delete(id);
   }
   return skip;
-}
-function getPendingBoxUpgradeCount(ctx) {
+}function getPendingBoxUpgradeCount(ctx) {
   const { config, state } = ctx;
   const plan = planBoxUpgradesForTeam({
     teamDetails: state.bridge?.teamDetails || [],
@@ -3979,8 +4065,7 @@ function getPendingBoxUpgradeCount(ctx) {
     },
   });
   return plan.totalUpgrades;
-}
-async function runBoxUpgrades(ctx, { force = false } = {}) {
+}async function runBoxUpgrades(ctx, { force = false } = {}) {
   const { config, state, dom, sendBridgeCmd } = ctx;
   if (!state.alive) return { upgraded: 0 };
   if (!force && (config.paused || !config.team.autoUpgradeFromBox)) return { upgraded: 0 };
@@ -4108,8 +4193,7 @@ async function runBoxUpgrades(ctx, { force = false } = {}) {
 // --- src/modules/box-cleaner.js ---
 const pauseCleanMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// Pokédex oficial de Lendários, Míticos, Ultra Beasts e Paradoxos (Gen 1–9)
-const LEGENDARY_MYTHICAL_DEX = new Set([
+// Pokédex oficial de Lendários, Míticos, Ultra Beasts e Paradoxos (Gen 1–9)const LEGENDARY_MYTHICAL_DEX = new Set([
   // Gen 1
   144, 145, 146, 150, 151,
   // Gen 2
@@ -4128,8 +4212,7 @@ const LEGENDARY_MYTHICAL_DEX = new Set([
   888, 889, 890, 891, 892, 893, 894, 895, 896, 897, 898, 905,
   // Gen 9 (Lendários, Míticos & Paradoxos especiais)
   1001, 1002, 1003, 1004, 1007, 1008, 1009, 1010, 1014, 1015, 1016, 1017, 1020, 1021, 1022, 1023, 1024, 1025,
-]);
-function baseDexFromSpeciesId(speciesId) {
+]);function baseDexFromSpeciesId(speciesId) {
   const id = Number(speciesId);
   if (!Number.isFinite(id) || id <= 0) return null;
   if (id >= 13000 && id < 14000) return id - 13000;
@@ -4138,8 +4221,7 @@ function baseDexFromSpeciesId(speciesId) {
   if (id >= 3000 && id < 4000) return id - 3000;
   if (id >= 4000 && id < 13000) return id % 1000;
   return id;
-}
-function isMegaSpeciesId(speciesId) {
+}function isMegaSpeciesId(speciesId) {
   const id = Number(speciesId);
   if (!Number.isFinite(id) || id <= 0) return false;
   return (id >= 3000 && id < 4000) || (id > 9000 && id < 10000) || (id >= 13000 && id < 14000);
@@ -4148,8 +4230,7 @@ function isMegaSpeciesId(speciesId) {
 /**
  * Converte o índice compacto `state.bridge.pokemonMeta` em objetos completos de Pokémon
  * (incluindo os flags de proteção enviados pela ponte).
- */
-function buildAllPokemonsFromMeta(pokemonMeta = {}) {
+ */function buildAllPokemonsFromMeta(pokemonMeta = {}) {
   const out = [];
   if (!pokemonMeta || typeof pokemonMeta !== 'object') return out;
   for (const [id, arr] of Object.entries(pokemonMeta)) {
@@ -4185,8 +4266,7 @@ function buildAllPokemonsFromMeta(pokemonMeta = {}) {
 
 /**
  * Retorna a lista de motivos pelos quais um Pokémon NÃO pode ser vendido na limpeza da Box.
- */
-function getSellProtectionReasons(pk, { protectPotencia4 = true, rarityLookup = getSpeciesRarity } = {}) {
+ */function getSellProtectionReasons(pk, { protectPotencia4 = true, rarityLookup = getSpeciesRarity } = {}) {
   const reasons = [];
   if (!pk || typeof pk !== 'object') return ['inválido'];
 
@@ -4237,8 +4317,7 @@ function speciesGroupKey(pk) {
 /**
  * Planeja quais Pokémon do Depósito estão abaixo do Rank mínimo (`minKeepRank`) e podem ser vendidos
  * com segurança — sempre protegendo Equipe, Coleção, Shinies, Lendários, Míticos, Megas, P4/P5, etc.
- */
-function planBoxCleanup(allPokemons = [], options = {}) {
+ */function planBoxCleanup(allPokemons = [], options = {}) {
   const minKeepRank = options.minKeepRank || 'A';
   const protectPotencia4 = options.protectPotencia4 !== false;
   const keepOnePerSpecies = options.keepOnePerSpecies !== false;
@@ -4322,8 +4401,7 @@ function planBoxCleanup(allPokemons = [], options = {}) {
     keptByRankCount,
     keptSpeciesGuardCount,
   };
-}
-function getBoxCleanupPreview(ctx) {
+}function getBoxCleanupPreview(ctx) {
   const { config, state } = ctx;
   const all = buildAllPokemonsFromMeta(state.bridge?.pokemonMeta || {});
   return planBoxCleanup(all, {
@@ -4331,8 +4409,7 @@ function getBoxCleanupPreview(ctx) {
     protectPotencia4: config.team.cleanProtectPotencia4 !== false,
     keepOnePerSpecies: config.team.cleanKeepOnePerSpecies !== false,
   });
-}
-async function runBoxCleanup(ctx, { force = false } = {}) {
+}async function runBoxCleanup(ctx, { force = false } = {}) {
   const { config, state, dom, sendBridgeCmd } = ctx;
   if (!state.alive) return { sold: 0 };
   if (!force && (config.paused || !config.team.autoCleanBox)) return { sold: 0 };
@@ -4413,8 +4490,7 @@ function applyEcoMode(doc, enabled) {
     }
   `;
   (doc.head || doc.documentElement).appendChild(style);
-}
-async function tickDailyPass(ctx, force = false) {
+}async function tickDailyPass(ctx, force = false) {
   const { config, state, dom, storage } = ctx;
   if (!force && (config.paused || !config.extras.autoDailyPass)) return;
   if (state.modalLock || dom.isInSpecialArena() || state.shinyOnScreen) return;
@@ -4453,8 +4529,7 @@ async function tickDailyPass(ctx, force = false) {
       await dom.closeActiveModal();
     }
   }, { force });
-}
-async function tickFreePrey(ctx, force = false) {
+}async function tickFreePrey(ctx, force = false) {
   const { config, state, dom, storage } = ctx;
   if (!force && (config.paused || !config.extras.autoFreePrey)) return;
   if (state.modalLock || dom.isInSpecialArena() || state.shinyOnScreen) return;
@@ -4529,8 +4604,7 @@ async function tickFreePrey(ctx, force = false) {
       await dom.closeActiveModal();
     }
   }, { force });
-}
-async function hopTopCatchRoute(ctx, force = false) {
+}async function hopTopCatchRoute(ctx, force = false) {
   const { state, dom } = ctx;
   return ctx.withModalLock('Top Catch Hop', async () => {
     const poke = dom.getActivePokemon();
@@ -4566,8 +4640,7 @@ async function hopTopCatchRoute(ctx, force = false) {
     }
     return ok;
   }, { force });
-}
-async function goNextManualQueueHunt(ctx) {
+}async function goNextManualQueueHunt(ctx) {
   const { config, state, dom, storage } = ctx;
   const entries = parseManualQueue(config.extras.manualQueueText);
   if (entries.length === 0) {
@@ -5652,16 +5725,13 @@ function ensureObserverOn(key, node, onChange, opts = { childList: true, subtree
   });
   observer.observe(node, opts);
   overlayObservers.set(key, { node, observer });
-}
-function clearGameOverlays(doc) {
+}function clearGameOverlays(doc) {
   disconnectOverlayObservers();
   if (!doc) return;
   isMutating = true;
   try {
     doc.querySelectorAll(`.${BADGE_CLASS}`).forEach((el) => el.remove());
     doc.getElementById(INLINE_STYLE_ID)?.remove();
-    // 4) Selos de Rank dentro de modais abertos (Box / Depósito / Coleção / Mochila)
-    syncBoxModalBadges(ctx, doc, reSync);
   } finally {
     isMutating = false;
   }
@@ -5759,8 +5829,7 @@ function getSpacedText(el) {
     if (parts.length > 0) return parts.join(' ').replace(/\s+/g, ' ').trim();
   }
   return String(el.textContent || '').replace(/\s+/g, ' ').trim();
-}
-function parseCardStatsFromText(rawText) {
+}function parseCardStatsFromText(rawText) {
   const txt = String(rawText || '').replace(/\s+/g, ' ').trim();
   if (!txt || txt.length > 420) return null;
 
@@ -5990,8 +6059,7 @@ function syncBoxModalBadges(ctx, doc, reSync) {
 /**
  * Injeta e mantém estáveis (via MutationObserver síncrono antes do repaint) os selos de Rank (S+..D)
  * na barra da equipe (#time), no Pokémon ativo (#ativo-card), na Box/Coleção/Depósito e o multiplicador em #hud-hunt.
- */
-function syncGameOverlays(ctx) {
+ */function syncGameOverlays(ctx) {
   const { config, state, dom } = ctx;
   const doc = dom.doc;
   if (!doc) return;
@@ -6496,6 +6564,44 @@ function createHudController(ctx) {
 
             <div class="card">
               <div class="card-title">
+                <span>🛒 Compra Automática de Pokébolas</span>
+                <span id="lbl-autobuy-stock">Estoque: —</span>
+              </div>
+              <div class="tog" id="tog-autobuy-balls">
+                <span>Repor Pokébolas automaticamente</span>
+                <span class="state"></span>
+              </div>
+              <div class="grid2">
+                <div class="field">
+                  <label>Pokébola p/ comprar</label>
+                  <select id="sel-autobuy-ball">
+                    <option value="pref">Mesma da Preferida</option>
+                    <option value="poke">Poke Ball</option>
+                    <option value="great">Great Ball</option>
+                    <option value="super">Super Ball</option>
+                    <option value="ultra">Ultra Ball</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label>Comprar se estoque &lt;</label>
+                  <input type="number" id="inp-autobuy-min" min="1" max="50000" />
+                </div>
+              </div>
+              <div class="grid2">
+                <div class="field">
+                  <label>Completar até (alvo)</label>
+                  <input type="number" id="inp-autobuy-target" min="1" max="50000" />
+                </div>
+                <div class="field">
+                  <label>Reserva mín. de Ouro</label>
+                  <input type="number" id="inp-autobuy-reserve" min="0" max="999999999" step="1000" />
+                </div>
+              </div>
+              <button class="btn sm primary" id="btn-autobuy-now">🛒 Completar até o Alvo</button>
+            </div>
+
+            <div class="card">
+              <div class="card-title">
                 <span>📜 Histórico de Capturas</span>
                 <button class="btn sm" id="btn-clear-caps">Limpar</button>
               </div>
@@ -6971,6 +7077,32 @@ function createHudController(ctx) {
     q('#sel-ball-pref').addEventListener('change', (e) => {
       config.capture.ballPref = e.target.value;
       ctx.saveConfig();
+      render();
+    });
+    q('#tog-autobuy-balls').addEventListener('click', () => toggleBool(config.capture, 'autoBuyEnabled'));
+    q('#sel-autobuy-ball').addEventListener('change', (e) => {
+      config.capture.autoBuyBall = e.target.value || 'pref';
+      ctx.saveConfig();
+      render();
+    });
+    q('#inp-autobuy-min').addEventListener('change', (e) => {
+      config.capture.autoBuyMinStock = Math.max(1, Math.min(50000, Math.floor(Number(e.target.value) || 50)));
+      ctx.saveConfig();
+      render();
+    });
+    q('#inp-autobuy-target').addEventListener('change', (e) => {
+      config.capture.autoBuyTargetStock = Math.max(1, Math.min(50000, Math.floor(Number(e.target.value) || 200)));
+      ctx.saveConfig();
+      render();
+    });
+    q('#inp-autobuy-reserve').addEventListener('change', (e) => {
+      config.capture.autoBuyMinGoldReserve = Math.max(0, Math.floor(Number(e.target.value) || 0));
+      ctx.saveConfig();
+      render();
+    });
+    q('#btn-autobuy-now').addEventListener('click', () => {
+      tickAutoBuyBalls(ctx, { force: true });
+      render();
     });
     q('#btn-clear-caps').addEventListener('click', () => {
       state.captureHistory = [];
@@ -7549,6 +7681,18 @@ function createHudController(ctx) {
     setToggleVisual('#tog-shiny-guard', config.capture.shinyGuard);
     setVal('#sel-ball-pref', config.capture.ballPref);
     q('#lbl-catches').textContent = `${state.stats.captures} captura(s)`;
+
+    setToggleVisual('#tog-autobuy-balls', config.capture.autoBuyEnabled);
+    setVal('#sel-autobuy-ball', config.capture.autoBuyBall || 'pref');
+    setVal('#inp-autobuy-min', config.capture.autoBuyMinStock ?? 50);
+    setVal('#inp-autobuy-target', config.capture.autoBuyTargetStock ?? 200);
+    setVal('#inp-autobuy-reserve', config.capture.autoBuyMinGoldReserve ?? 0);
+    const autoBuyInfo = resolveAutoBuyBallChoice(ctx);
+    const autoBuyStockEl = q('#lbl-autobuy-stock');
+    if (autoBuyStockEl) {
+      const stkTxt = autoBuyInfo.currentStock != null ? formatCompactPt(autoBuyInfo.currentStock) : '—';
+      autoBuyStockEl.textContent = `${autoBuyInfo.label}: ${stkTxt}`;
+    }
     const capHistBox = q('#cap-hist-box');
     if (capHistBox) {
       const hist = state.captureHistory || [];
@@ -7831,6 +7975,7 @@ function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.documen
     lastBridgeCaptureAt: 0,
     lastTargetCaptureTs: 0,
     lastTargetCaptureName: '',
+    lastAutoBuyBallAt: 0,
     bridgeCaidoTriedAt: new Map(),
     observedCaidosNode: null,
     caidosObserver: null,
@@ -7872,6 +8017,7 @@ function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.documen
       pokemonMeta: {},
       balls: {},
       ballCatalog: [],
+      gold: null,
       caidos: [],
       combatLeftMs: 0,
       queue: null,
@@ -7881,6 +8027,7 @@ function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.documen
       centerReturns: 0,
       captures: 0,
       ballsThrown: 0,
+      ballsBought: 0,
       shiniesSeen: 0,
       teamSwaps: 0,
       evolutions: 0,
@@ -8007,6 +8154,9 @@ function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.documen
     }
     if (data.balls && typeof data.balls === 'object') {
       state.bridge.balls = data.balls;
+    }
+    if (data.gold != null && Number.isFinite(Number(data.gold))) {
+      state.bridge.gold = Number(data.gold);
     }
     if (Array.isArray(data.ballCatalog) && data.ballCatalog.length > 0) {
       state.bridge.ballCatalog = data.ballCatalog;
@@ -8225,11 +8375,12 @@ function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.documen
     }, 1800)
   );
 
-  // Loop médio (5s): rotação de equipe, evolução, promoção do Box e guardar repetidos
+  // Loop médio (5s): rotação de equipe, evolução, promoção do Box, guardar repetidos e auto-compra de bolas
   state.timers.push(
     setInterval(() => {
       if (!state.alive) return;
       tickTeamRotation(ctx);
+      tickAutoBuyBalls(ctx, { force: false });
       void tickAutoEvolve(ctx);
       void runBoxUpgrades(ctx, { force: false });
       void runDuplicateStorage(ctx, { force: false });

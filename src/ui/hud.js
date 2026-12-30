@@ -2,7 +2,12 @@ import { VERSION, HUD_HOST_ID, TYPE_LABELS_PT } from '../core/constants.js';
 import { formatCompactPt, formatRatePerHour, formatDurationShort, escapeHtml } from '../core/utils.js';
 import { HUD_CSS } from './hud-styles.js';
 import { computeLiveMetrics, goQuickBestXpHunt, benchmarkBestXpHunt, goToRecommendedSlug } from '../modules/xp-grind.js';
-import { computeCaptureRateMetrics, createCaptureTracker } from '../modules/target-capture.js';
+import {
+  computeCaptureRateMetrics,
+  createCaptureTracker,
+  resolveAutoBuyBallChoice,
+  tickAutoBuyBalls,
+} from '../modules/target-capture.js';
 import {
   rankHuntsForPokemon,
   getSpeciesCatalogSize,
@@ -284,6 +289,44 @@ export function createHudController(ctx) {
                   <option value="ultra">Ultra Ball</option>
                 </select>
               </div>
+            </div>
+
+            <div class="card">
+              <div class="card-title">
+                <span>🛒 Compra Automática de Pokébolas</span>
+                <span id="lbl-autobuy-stock">Estoque: —</span>
+              </div>
+              <div class="tog" id="tog-autobuy-balls">
+                <span>Repor Pokébolas automaticamente</span>
+                <span class="state"></span>
+              </div>
+              <div class="grid2">
+                <div class="field">
+                  <label>Pokébola p/ comprar</label>
+                  <select id="sel-autobuy-ball">
+                    <option value="pref">Mesma da Preferida</option>
+                    <option value="poke">Poke Ball</option>
+                    <option value="great">Great Ball</option>
+                    <option value="super">Super Ball</option>
+                    <option value="ultra">Ultra Ball</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label>Comprar se estoque &lt;</label>
+                  <input type="number" id="inp-autobuy-min" min="1" max="50000" />
+                </div>
+              </div>
+              <div class="grid2">
+                <div class="field">
+                  <label>Completar até (alvo)</label>
+                  <input type="number" id="inp-autobuy-target" min="1" max="50000" />
+                </div>
+                <div class="field">
+                  <label>Reserva mín. de Ouro</label>
+                  <input type="number" id="inp-autobuy-reserve" min="0" max="999999999" step="1000" />
+                </div>
+              </div>
+              <button class="btn sm primary" id="btn-autobuy-now">🛒 Completar até o Alvo</button>
             </div>
 
             <div class="card">
@@ -763,6 +806,32 @@ export function createHudController(ctx) {
     q('#sel-ball-pref').addEventListener('change', (e) => {
       config.capture.ballPref = e.target.value;
       ctx.saveConfig();
+      render();
+    });
+    q('#tog-autobuy-balls').addEventListener('click', () => toggleBool(config.capture, 'autoBuyEnabled'));
+    q('#sel-autobuy-ball').addEventListener('change', (e) => {
+      config.capture.autoBuyBall = e.target.value || 'pref';
+      ctx.saveConfig();
+      render();
+    });
+    q('#inp-autobuy-min').addEventListener('change', (e) => {
+      config.capture.autoBuyMinStock = Math.max(1, Math.min(50000, Math.floor(Number(e.target.value) || 50)));
+      ctx.saveConfig();
+      render();
+    });
+    q('#inp-autobuy-target').addEventListener('change', (e) => {
+      config.capture.autoBuyTargetStock = Math.max(1, Math.min(50000, Math.floor(Number(e.target.value) || 200)));
+      ctx.saveConfig();
+      render();
+    });
+    q('#inp-autobuy-reserve').addEventListener('change', (e) => {
+      config.capture.autoBuyMinGoldReserve = Math.max(0, Math.floor(Number(e.target.value) || 0));
+      ctx.saveConfig();
+      render();
+    });
+    q('#btn-autobuy-now').addEventListener('click', () => {
+      tickAutoBuyBalls(ctx, { force: true });
+      render();
     });
     q('#btn-clear-caps').addEventListener('click', () => {
       state.captureHistory = [];
@@ -1341,6 +1410,18 @@ export function createHudController(ctx) {
     setToggleVisual('#tog-shiny-guard', config.capture.shinyGuard);
     setVal('#sel-ball-pref', config.capture.ballPref);
     q('#lbl-catches').textContent = `${state.stats.captures} captura(s)`;
+
+    setToggleVisual('#tog-autobuy-balls', config.capture.autoBuyEnabled);
+    setVal('#sel-autobuy-ball', config.capture.autoBuyBall || 'pref');
+    setVal('#inp-autobuy-min', config.capture.autoBuyMinStock ?? 50);
+    setVal('#inp-autobuy-target', config.capture.autoBuyTargetStock ?? 200);
+    setVal('#inp-autobuy-reserve', config.capture.autoBuyMinGoldReserve ?? 0);
+    const autoBuyInfo = resolveAutoBuyBallChoice(ctx);
+    const autoBuyStockEl = q('#lbl-autobuy-stock');
+    if (autoBuyStockEl) {
+      const stkTxt = autoBuyInfo.currentStock != null ? formatCompactPt(autoBuyInfo.currentStock) : '—';
+      autoBuyStockEl.textContent = `${autoBuyInfo.label}: ${stkTxt}`;
+    }
     const capHistBox = q('#cap-hist-box');
     if (capHistBox) {
       const hist = state.captureHistory || [];

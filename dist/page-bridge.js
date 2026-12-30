@@ -169,6 +169,7 @@
     pokemons: new Map(),
     balls: {},
     ballCatalog: [],
+    gold: null,
     fieldMobs: new Map(),
   };
 
@@ -322,6 +323,7 @@
       boxBestBySpecies,
       boxSameSpeciesCandidates,
       balls: { ...gameState.balls },
+      gold: gameState.gold,
       caidos: getActiveCaidos(),
       queue: getQueueSnapshot(),
     };
@@ -720,6 +722,10 @@
     }
 
     if (patch.level != null) gameState.level = Number(patch.level) || gameState.level;
+    if (patch.gold != null) {
+      const g = Number(patch.gold);
+      if (Number.isFinite(g) && g >= 0) gameState.gold = g;
+    }
     if ('noCentro' in patch) {
       gameState.noCentro = Boolean(patch.noCentro);
     }
@@ -837,7 +843,12 @@
       if (Array.isArray(msg.catalogoBolas)) {
         gameState.ballCatalog = msg.catalogoBolas
           .filter((b) => b && b.id != null)
-          .map((b) => ({ id: Number(b.id), nome: String(b.nome || '') }));
+          .map((b) => ({
+            id: Number(b.id),
+            nome: String(b.nome || ''),
+            priceGold: Number(b.priceGold) || 0,
+            compravel: b.compravel !== false && (Number(b.priceGold) || 0) > 0,
+          }));
       }
       if (Array.isArray(msg.hunts)) {
         huntsCatalog = msg.hunts
@@ -1036,6 +1047,19 @@
       const slot = Number(req.slot);
       const ok = sendToGameWs({ t: 'ball.throw', ballId, slot });
       emitToContent('__pih_cmd_ack', { cmd: 'ball.throw', ballId, slot, ok });
+    } else if (req.cmd === 'shop.buyBall' && req.ballId != null && req.qty != null) {
+      const id = Number(req.ballId);
+      const qty = Math.floor(Number(req.qty) || 0);
+      const entry = gameState.ballCatalog.find((b) => b && Number(b.id) === id) || null;
+      const isBuyable = entry ? Boolean(entry.compravel) : id >= 1 && id <= 4;
+      const ok =
+        Number.isInteger(id) &&
+        id > 0 &&
+        qty >= 1 &&
+        qty <= 5000 &&
+        isBuyable &&
+        sendToGameWs({ t: 'shop.buy', kind: 'ball', id, qty });
+      emitToContent('__pih_cmd_ack', { cmd: 'shop.buyBall', ballId: id, qty, ok });
     } else if (req.cmd === 'shop.sellPokemon' && req.pokemonId != null) {
       const pid = Number(req.pokemonId);
       const pk =

@@ -6,6 +6,7 @@ import {
   matchesTargetSpecies,
   parseTargetSpeciesList,
   parseCombatLogEntry,
+  formatCompactPt,
 } from '../core/utils.js';
 import { ratePokemonStats, meetsMinRank } from './pokemon-rater.js';
 
@@ -364,6 +365,7 @@ export function processCaidosContainer(ctx, container) {
   const inv = dom.getBallInventory();
   if (inv.total !== null && inv.total <= 0) {
     ctx.setNote('Sem Pokébolas no estoque!');
+    if (config.capture.autoBuyEnabled) tickAutoBuyBalls(ctx, { force: false });
     return;
   }
 
@@ -548,6 +550,7 @@ export function processBridgeCaidos(ctx) {
   });
   if (ballId == null) {
     ctx.setNote('Sem Pokébolas no estoque!');
+    if (config.capture.autoBuyEnabled) tickAutoBuyBalls(ctx, { force: false });
     return false;
   }
 
@@ -591,6 +594,137 @@ export function processBridgeCaidos(ctx) {
   }, waitMs);
 
   return true;
+}
+
+export function resolveAutoBuyBallChoice(ctx) {
+  const { config, state, dom } = ctx || {};
+  const cap = config?.capture || {};
+  let key = cap.autoBuyBall || 'pref';
+  if (key === 'pref') {
+    const pref = cap.ballPref || 'auto';
+    if (pref === 'auto') {
+      const huntLv = dom?.getCurrentHunt?.()?.targetLevel ?? 1;
+      key = huntLv >= 25 ? 'ultra' : 'poke';
+    } else {
+      key = pref;
+    }
+  }
+  const matcher = BALL_MATCHERS.find((m) => m.key === key && m.key !== 'beast') || BALL_MATCHERS[0];
+  const catalog = Array.isArray(state?.bridge?.ballCatalog) ? state.bridge.ballCatalog : [];
+  const catEntry =
+    catalog.find((b) => {
+      const norm = normalizeText(b?.nome || '');
+      return norm.includes(matcher.token) || norm.includes(matcher.key);
+    }) ||
+    catalog.find((b) => Number(b?.id) === matcher.idx + 1) ||
+    null;
+
+  const id = catEntry ? Number(catEntry.id) : matcher.idx + 1;
+  const label = catEntry?.nome || matcher.label;
+  const priceGold = catEntry ? Number(catEntry.priceGold) || 0 : 0;
+  const compravel = catEntry ? Boolean(catEntry.compravel) : id >= 1 && id <= 4;
+
+  const bridgeBalls = state?.bridge?.balls || {};
+  let currentStock = null;
+  if (Object.keys(bridgeBalls).length > 0) {
+    currentStock = Number(bridgeBalls[id] ?? bridgeBalls[String(id)] ?? 0);
+  } else {
+    const inv = dom?.getBallInventory?.();
+    if (inv && Array.isArray(inv.counts) && inv.counts[matcher.idx] != null) {
+      currentStock = Number(inv.counts[matcher.idx]) || 0;
+    }
+  }
+
+  return { id, key: matcher.key, label, priceGold, compravel, currentStock };
+}
+
+export function planAutoBuyBalls(ctx, { force = false } = {}) {
+  const { config, state, dom } = ctx || {};
+  const cap = config?.capture || {};
+  const ball = resolveAutoBuyBallChoice(ctx);
+
+  const minStock = Math.max(1, Math.floor(Number(cap.autoBuyMinStock) || 50));
+  const targetStock = Math.max(minStock, Math.min(50000, Math.floor(Number(cap.autoBuyTargetStock) || 200)));
+  const minReserve = Math.max(0, Math.floor(Number(cap.autoBuyMinGoldReserve) || 0));
+
+  if (!ball.compravel) {
+    return { shouldBuy: false, reason: 'not_buyable', ball };
+  }
+
+  if (!force && ball.currentStock !== null && ball.currentStock >= minStock) {
+    return { shouldBuy: false, reason: 'stock_ok', ball, targetStock };
+  }
+
+  const needed = ball.currentStock !== null ? Math.max(0, targetStock - ball.currentStock) : targetStock;
+  if (needed <= 0) {
+    return { shouldBuy: false, reason: 'target_reached', ball, targetStock };
+  }
+
+  const gold =
+    state?.bridge?.gold != null && Number.isFinite(Number(state.bridge.gold))
+      ? Number(state.bridge.gold)
+      : dom?.getTrainerInfo?.()?.gold ?? null;
+
+  let qty = Math.min(5000, needed);
+  if (ball.priceGold > 0 && gold != null) {
+    const spendable = Math.max(0, gold - minReserve);
+    const maxAffordable = Math.floor(spendable / ball.priceGold);
+    if (maxAffordable <= 0) {
+      return { shouldBuy: false, reason: 'no_gold', ball, gold, minReserve, targetStock };
+    }
+    qty = Math.min(qty, maxAffordable);
+  }
+
+  return {
+    shouldBuy: true,
+    reason: 'ok',
+    ball,
+    ballId: ball.id,
+    ballLabel: ball.label,
+    qty,
+    targetStock,
+    totalCost: ball.priceGold > 0 ? qty * ball.priceGold : 0,
+    currentStock: ball.currentStock,
+  };
+}
+
+export function tickAutoBuyBalls(ctx, { force = false, now = Date.now() } = {}) {
+  const { config, state } = ctx || {};
+  if (!ctx?.isAlive?.()) return { bought: 0 };
+  if (!force && (config.paused || !config.capture.autoBuyEnabled)) return { bought: 0 };
+  if (!state.bridge?.socketReady) {
+    if (force) ctx.setNote('⚠️ Dê F5 no jogo (1x) para comprar Pokébolas pela ponte.');
+    return { bought: 0 };
+  }
+  if (!force && now - (state.lastAutoBuyBallAt || 0) < 12_000) return { bought: 0 };
+
+  const plan = planAutoBuyBalls(ctx, { force });
+  if (!plan.shouldBuy) {
+    if (force) {
+      if (plan.reason === 'no_gold') {
+        ctx.setNote(`Ouro insuficiente para comprar ${plan.ball.label} (respeitando reserva).`);
+      } else if (plan.reason === 'not_buyable') {
+        ctx.setNote(`${plan.ball.label} não é vendida por Ouro na loja.`);
+      } else if (plan.reason === 'target_reached') {
+        ctx.setNote(`Estoque de ${plan.ball.label} já atingiu o alvo (${plan.targetStock}).`);
+      } else {
+        ctx.setNote(`Estoque de ${plan.ball.label} já está suficiente.`);
+      }
+    }
+    return { bought: 0, reason: plan.reason };
+  }
+
+  state.lastAutoBuyBallAt = now;
+  ctx.sendBridgeCmd({ cmd: 'shop.buyBall', ballId: plan.ballId, qty: plan.qty });
+  if (state.stats) {
+    state.stats.ballsBought = (state.stats.ballsBought || 0) + plan.qty;
+  }
+
+  const costTxt = plan.totalCost > 0 ? ` (${formatCompactPt(plan.totalCost)} ouro)` : '';
+  ctx.pushEvent('ok', `🛒 Auto-compra: +${plan.qty}× ${plan.ballLabel}${costTxt}`);
+  ctx.setNote(`🛒 Comprando +${plan.qty}× ${plan.ballLabel}${costTxt}...`);
+  ctx.renderHud?.();
+  return { bought: plan.qty, ballId: plan.ballId, ballLabel: plan.ballLabel, totalCost: plan.totalCost };
 }
 
 export function ensureCaptureObservers(ctx) {

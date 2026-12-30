@@ -11,6 +11,7 @@ import {
   recordCaptureEvent,
   computeCaptureRateMetrics,
   processBridgeCaidos,
+  tickAutoBuyBalls,
 } from './modules/target-capture.js';
 import { tickTeamRotation, tickAutoEvolve } from './modules/team-trainer.js';
 import { runDuplicateStorage, runBoxUpgrades } from './modules/duplicate-keeper.js';
@@ -57,6 +58,7 @@ export function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.
     lastBridgeCaptureAt: 0,
     lastTargetCaptureTs: 0,
     lastTargetCaptureName: '',
+    lastAutoBuyBallAt: 0,
     bridgeCaidoTriedAt: new Map(),
     observedCaidosNode: null,
     caidosObserver: null,
@@ -98,6 +100,7 @@ export function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.
       pokemonMeta: {},
       balls: {},
       ballCatalog: [],
+      gold: null,
       caidos: [],
       combatLeftMs: 0,
       queue: null,
@@ -107,6 +110,7 @@ export function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.
       centerReturns: 0,
       captures: 0,
       ballsThrown: 0,
+      ballsBought: 0,
       shiniesSeen: 0,
       teamSwaps: 0,
       evolutions: 0,
@@ -233,6 +237,9 @@ export function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.
     }
     if (data.balls && typeof data.balls === 'object') {
       state.bridge.balls = data.balls;
+    }
+    if (data.gold != null && Number.isFinite(Number(data.gold))) {
+      state.bridge.gold = Number(data.gold);
     }
     if (Array.isArray(data.ballCatalog) && data.ballCatalog.length > 0) {
       state.bridge.ballCatalog = data.ballCatalog;
@@ -451,11 +458,12 @@ export function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.
     }, 1800)
   );
 
-  // Loop médio (5s): rotação de equipe, evolução, promoção do Box e guardar repetidos
+  // Loop médio (5s): rotação de equipe, evolução, promoção do Box, guardar repetidos e auto-compra de bolas
   state.timers.push(
     setInterval(() => {
       if (!state.alive) return;
       tickTeamRotation(ctx);
+      tickAutoBuyBalls(ctx, { force: false });
       void tickAutoEvolve(ctx);
       void runBoxUpgrades(ctx, { force: false });
       void runDuplicateStorage(ctx, { force: false });

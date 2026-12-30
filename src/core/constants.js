@@ -1,4 +1,4 @@
-export const VERSION = '1.19.1';
+export const VERSION = '1.20.1';
 export const HUD_HOST_ID = 'pih-companion-root';
 export const ECO_STYLE_ID = 'pih-companion-eco-style';
 
@@ -217,6 +217,11 @@ export const DEFAULT_CONFIG = {
     targetCapturedCount: 0,
     targetMinRank: 'any', // 'any' | 'B' | 'A' | 'S' | 'S+'
     targetOnComplete: 'stop_capture', // 'stop_capture' | 'pause_all' | 'go_center'
+    autoBuyEnabled: false,
+    autoBuyBall: 'pref', // 'pref' | 'poke' | 'great' | 'super' | 'ultra'
+    autoBuyMinStock: 50,
+    autoBuyTargetStock: 200,
+    autoBuyMinGoldReserve: 0,
   },
   team: {
     rotationMode: 'off', // 'off' | 'equilibrar' | 'sazonal' | 'meta_nivel'

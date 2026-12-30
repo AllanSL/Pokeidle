@@ -31,6 +31,9 @@ import {
   processCaidosContainer,
   processBridgeCaidos,
   selectBestBallIdFromBridge,
+  resolveAutoBuyBallChoice,
+  planAutoBuyBalls,
+  tickAutoBuyBalls,
   isPocketModeActive,
   isCaptureControlClickable,
 } from '../src/modules/target-capture.js';
@@ -290,7 +293,7 @@ test('Treino de Equipe & Telemetria & Bundles dist/*', () => {
 
   const manifest = JSON.parse(fs.readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
   assert.equal(manifest.version, VERSION);
-  assert.equal(manifest.version, '1.19.1');
+  assert.equal(manifest.version, '1.20.1');
 
   for (const rel of ['dist/page-bridge.js', 'dist/content-early.js', 'dist/content.js', 'dist/pokeidle-companion.user.js']) {
     const code = fs.readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8');
@@ -1883,4 +1886,155 @@ test('Chance de Captura por Pokébola: calcula taxas oficiais por estágio evolu
   assert.equal(huntRates[0].spawnPct, 75);
   assert.equal(huntRates[1].name, 'Staryu');
   assert.equal(huntRates[1].spawnPct, 25);
+});
+
+test('Compra Automática de Pokébolas: respeita estoque mínimo, reserva de ouro, cooldown e trava na ponte (shop.buyBall)', () => {
+  const bridgeCode = fs.readFileSync(new URL('../src/bridge/page-bridge.js', import.meta.url), 'utf8');
+  const docListeners = {};
+
+  class FakeWebSocket {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      this.listeners = {};
+      this.sent = [];
+    }
+    addEventListener(type, fn) {
+      (this.listeners[type] ||= []).push(fn);
+    }
+    send(data) {
+      this.sent.push(JSON.parse(data));
+    }
+    receiveServerFrame(obj) {
+      for (const fn of this.listeners.message || []) fn({ data: JSON.stringify(obj) });
+    }
+  }
+
+  const sandbox = {
+    window: null,
+    location: { href: 'https://pokeidle.io/app', host: 'pokeidle.io', hostname: 'pokeidle.io' },
+    URL,
+    Date,
+    CustomEvent: class {
+      constructor(type, init) {
+        this.type = type;
+        this.detail = init?.detail;
+      }
+    },
+    WebSocket: FakeWebSocket,
+    document: {
+      documentElement: { dataset: {} },
+      addEventListener(type, fn) {
+        (docListeners[type] ||= []).push(fn);
+      },
+      dispatchEvent(ev) {
+        for (const fn of docListeners[ev.type] || []) fn(ev);
+      },
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.window.top = sandbox.window;
+
+  vm.runInNewContext(bridgeCode, sandbox);
+
+  const ws = new sandbox.WebSocket('wss://pokeidle.io/ws');
+  const catalog = [
+    { id: 1, nome: 'Poke Ball', priceGold: 50, compravel: true },
+    { id: 2, nome: 'Great Ball', priceGold: 150, compravel: true },
+    { id: 3, nome: 'Super Ball', priceGold: 300, compravel: true },
+    { id: 4, nome: 'Ultra Ball', priceGold: 600, compravel: true },
+    { id: 5, nome: 'Beast Ball', priceGold: 0, compravel: false },
+  ];
+  ws.receiveServerFrame({
+    t: 'welcome',
+    catalogoBolas: catalog,
+    estado: { level: 30, gold: 45_000, balls: { 1: 200, 4: 15 } },
+  });
+
+  const ctx = {
+    config: {
+      paused: false,
+      capture: {
+        ballPref: 'ultra',
+        autoBuyEnabled: true,
+        autoBuyBall: 'pref',
+        autoBuyMinStock: 50,
+        autoBuyTargetStock: 200,
+        autoBuyMinGoldReserve: 15_000,
+      },
+    },
+    state: {
+      alive: true,
+      lastAutoBuyBallAt: 0,
+      bridge: {
+        socketReady: true,
+        gold: 45_000,
+        balls: { 1: 200, 4: 15 },
+        ballCatalog: catalog,
+      },
+      stats: { ballsBought: 0 },
+    },
+    dom: {
+      getCurrentHunt: () => ({ targetLevel: 30 }),
+      getTrainerInfo: () => ({ gold: 45_000 }),
+      getBallInventory: () => ({ counts: [200, 0, 0, 15, 0], total: 215 }),
+    },
+    isAlive: () => true,
+    setNote: () => {},
+    pushEvent: () => {},
+    renderHud: () => {},
+    sendBridgeCmd: (payload) => {
+      sandbox.document.dispatchEvent(new sandbox.CustomEvent('__pih_cmd', { detail: JSON.stringify(payload) }));
+    },
+  };
+
+  // 1) Resolve 'pref' -> Ultra Ball (id 4, estoque 15 < 50, alvo 200 -> faltam 185).
+  // Ouro livre: 45.000 - 15.000 = 30.000 -> limita a 50 Ultra Balls (50 × 600)
+  const choice = resolveAutoBuyBallChoice(ctx);
+  assert.equal(choice.id, 4);
+  assert.equal(choice.currentStock, 15);
+
+  const plan = planAutoBuyBalls(ctx);
+  assert.equal(plan.shouldBuy, true);
+  assert.equal(plan.qty, 50, 'Deve limitar a quantidade ao ouro disponível acima da reserva');
+  assert.equal(plan.totalCost, 30_000);
+
+  // Com bastante ouro (200.000), compra exatamente o que falta até o alvo: 200 - 15 = 185
+  ctx.state.bridge.gold = 200_000;
+  const planFull = planAutoBuyBalls(ctx);
+  assert.equal(planFull.shouldBuy, true);
+  assert.equal(planFull.qty, 185, 'Deve comprar exatamente (alvo - estoque atual) = 185');
+  ctx.state.bridge.gold = 45_000;
+
+  // 2) Executa compra -> envia { t: 'shop.buy', kind: 'ball', id: 4, qty: 50 } no WebSocket
+  const res = tickAutoBuyBalls(ctx, { now: 100_000 });
+  assert.equal(res.bought, 50);
+  assert.deepEqual(ws.sent, [{ t: 'shop.buy', kind: 'ball', id: 4, qty: 50 }]);
+  assert.equal(ctx.state.stats.ballsBought, 50);
+
+  // 3) Cooldown de 12s impede compra duplicada imediata
+  const dup = tickAutoBuyBalls(ctx, { now: 105_000 });
+  assert.equal(dup.bought, 0);
+  assert.equal(ws.sent.length, 1);
+
+  // 4) Quando estoque >= minStock (ex: 65), não dispara automático; mas force=true completa até o alvo (200 - 65 = 135)
+  ctx.state.bridge.balls[4] = 65;
+  ctx.state.bridge.gold = 200_000;
+  const okStock = planAutoBuyBalls(ctx);
+  assert.equal(okStock.shouldBuy, false);
+  assert.equal(okStock.reason, 'stock_ok');
+
+  const topUp = planAutoBuyBalls(ctx, { force: true });
+  assert.equal(topUp.shouldBuy, true);
+  assert.equal(topUp.qty, 135);
+
+  // 4b) Quando estoque já está >= alvo (200), nem force compra
+  ctx.state.bridge.balls[4] = 200;
+  const atTarget = planAutoBuyBalls(ctx, { force: true });
+  assert.equal(atTarget.shouldBuy, false);
+  assert.equal(atTarget.reason, 'target_reached');
+
+  // 5) Ponte bloqueia compra de Beast Ball (compravel: false)
+  ctx.sendBridgeCmd({ cmd: 'shop.buyBall', ballId: 5, qty: 10 });
+  assert.equal(ws.sent.length, 1, 'Beast Ball não comprável com ouro deve ser bloqueada na ponte');
 });
