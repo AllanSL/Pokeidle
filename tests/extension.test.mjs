@@ -41,9 +41,12 @@ import {
   calcMatchupAmp,
   listCatchableTargetSpecies,
   findHuntForTargetSpecies,
+  calculateSpeciesCatchChances,
+  getHuntCatchChances,
 } from '../src/modules/hunt-advisor.js';
 import { ratePokemonStats, compareWithBoxBest, meetsMinRank, compareTwoPokemons, diagnosePokemon } from '../src/modules/pokemon-rater.js';
 import { planDuplicateStorage, planBoxUpgradesForTeam } from '../src/modules/duplicate-keeper.js';
+import { planBoxCleanup, getSellProtectionReasons } from '../src/modules/box-cleaner.js';
 import { syncGameOverlays, parseCardStatsFromText } from '../src/ui/game-overlays.js';
 import { createDomHelpers } from '../src/dom/readers.js';
 
@@ -287,7 +290,7 @@ test('Treino de Equipe & Telemetria & Bundles dist/*', () => {
 
   const manifest = JSON.parse(fs.readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
   assert.equal(manifest.version, VERSION);
-  assert.equal(manifest.version, '1.17.1');
+  assert.equal(manifest.version, '1.19.1');
 
   for (const rel of ['dist/page-bridge.js', 'dist/content-early.js', 'dist/content.js', 'dist/pokeidle-companion.user.js']) {
     const code = fs.readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8');
@@ -1705,4 +1708,179 @@ test('Modo Pocket via WebSocket (page-bridge): rastreia campo.mobs caídos e env
   // Quando servidor remove slot 7 em `fora`, caidos fica vazio
   ws.receiveServerFrame({ t: 'campo', fora: [7] });
   assert.equal(emittedStates.at(-1).caidos.length, 0);
+});
+
+test('Limpeza da Box (planBoxCleanup): vende abaixo do Rank escolhido mas NUNCA vende Shiny, Lendário, Mítico, Mega, Coleção, Equipe ou P4+', () => {
+  const all = [
+    // Elegíveis p/ venda (Depósito, abaixo de Rank A, 2 Staryus fracos + 1 forte)
+    { id: 1, speciesId: 120, nome: 'Staryu', level: 20, slot: null, naColecao: false, iv: 68, potencia: 1, qualidade: 1.01, nota: 0.57, shiny: false }, // Rank D
+    { id: 2, speciesId: 120, nome: 'Staryu', level: 20, slot: null, naColecao: false, iv: 100, potencia: 2, qualidade: 1.05, nota: 1.25, shiny: false }, // Rank C
+    { id: 3, speciesId: 120, nome: 'Staryu', level: 20, slot: null, naColecao: false, iv: 140, potencia: 2, qualidade: 1.45, nota: 2.50, shiny: false }, // Rank S (mantém!)
+    // Protegidos mesmo com nota baixa (Rank D):
+    { id: 4, speciesId: 120, nome: 'Staryu', level: 20, slot: null, naColecao: false, iv: 50, potencia: 1, qualidade: 1.0, nota: 0.80, shiny: true }, // Shiny!
+    { id: 5, speciesId: 150, nome: 'Mewtwo', level: 50, slot: null, naColecao: false, iv: 50, potencia: 1, qualidade: 1.0, nota: 0.90, shiny: false }, // Lendário (dex 150)!
+    { id: 6, speciesId: 151, nome: 'Mew', level: 50, slot: null, naColecao: false, iv: 50, potencia: 1, qualidade: 1.0, nota: 0.90, shiny: false }, // Mítico (dex 151)!
+    { id: 7, speciesId: 120, nome: 'Staryu', level: 20, slot: null, naColecao: true, iv: 50, potencia: 1, qualidade: 1.0, nota: 0.80, shiny: false }, // Coleção!
+    { id: 8, speciesId: 120, nome: 'Staryu', level: 20, slot: 0, naColecao: false, iv: 50, potencia: 1, qualidade: 1.0, nota: 0.80, shiny: false }, // Equipe!
+    { id: 9, speciesId: 120, nome: 'Staryu', level: 20, slot: null, naColecao: false, iv: 50, potencia: 4, qualidade: 1.0, nota: 0.95, shiny: false }, // Potência P4!
+    { id: 10, speciesId: 3006, nome: 'Mega Charizard', level: 50, slot: null, naColecao: false, iv: 50, potencia: 1, qualidade: 1.0, nota: 0.90, shiny: false }, // Mega!
+    { id: 11, speciesId: 129, nome: 'Magikarp', level: 5, slot: null, naColecao: false, iv: 50, potencia: 1, qualidade: 1.0, nota: 0.80, shiny: false }, // Único Magikarp!
+  ];
+
+  // Com keepOnePerSpecies=true e minKeepRank='A': vende apenas Staryus id 1 e 2 (Magikarp id 11 é único da espécie!)
+  const planKeep1 = planBoxCleanup(all, {
+    minKeepRank: 'A',
+    protectPotencia4: true,
+    keepOnePerSpecies: true,
+  });
+  assert.deepEqual(
+    planKeep1.toSell.map((x) => x.pokemon.id),
+    [1, 2],
+    'Deve vender apenas os 2 Staryus fracos e proteger Shiny/Lendário/Mítico/Coleção/Equipe/P4/Mega/único Magikarp'
+  );
+  assert.equal(planKeep1.keptSpeciesGuardCount, 1);
+
+  // Com keepOnePerSpecies=false: agora também inclui Magikarp id 11, mas CONTINUA protegendo todos os especiais!
+  const planAll = planBoxCleanup(all, {
+    minKeepRank: 'A',
+    protectPotencia4: true,
+    keepOnePerSpecies: false,
+  });
+  assert.deepEqual(
+    planAll.toSell.map((x) => x.pokemon.id).sort((a, b) => a - b),
+    [1, 2, 11]
+  );
+
+  // Verifica motivos explícitos de proteção
+  assert.ok(getSellProtectionReasons(all[4]).includes('lendário/mítico'));
+  assert.ok(getSellProtectionReasons(all[5]).includes('lendário/mítico'));
+  assert.ok(getSellProtectionReasons(all[3]).includes('shiny'));
+  assert.ok(getSellProtectionReasons(all[8]).includes('P4'));
+});
+
+test('Trava dupla na ponte (shop.sellPokemon): bloqueia venda de Shiny/Coleção/Equipe e permite venda segura do Depósito', () => {
+  const bridgeCode = fs.readFileSync(new URL('../src/bridge/page-bridge.js', import.meta.url), 'utf8');
+  const docListeners = {};
+
+  class FakeWebSocket {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      this.listeners = {};
+      this.sent = [];
+    }
+    addEventListener(type, fn) {
+      (this.listeners[type] ||= []).push(fn);
+    }
+    send(data) {
+      this.sent.push(JSON.parse(data));
+    }
+    receiveServerFrame(obj) {
+      for (const fn of this.listeners.message || []) fn({ data: JSON.stringify(obj) });
+    }
+  }
+
+  const sandbox = {
+    window: null,
+    location: { href: 'https://pokeidle.io/app', host: 'pokeidle.io', hostname: 'pokeidle.io' },
+    URL,
+    Date,
+    CustomEvent: class {
+      constructor(type, init) {
+        this.type = type;
+        this.detail = init?.detail;
+      }
+    },
+    WebSocket: FakeWebSocket,
+    document: {
+      documentElement: { dataset: {} },
+      addEventListener(type, fn) {
+        (docListeners[type] ||= []).push(fn);
+      },
+      dispatchEvent(ev) {
+        for (const fn of docListeners[ev.type] || []) fn(ev);
+      },
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.window.top = sandbox.window;
+  vm.runInNewContext(bridgeCode, sandbox);
+
+  const ws = new sandbox.WebSocket('wss://pokeidle.io/ws');
+  ws.receiveServerFrame({
+    t: 'welcome',
+    hunts: [],
+    estado: {
+      noCentro: true,
+      automation: { pokemonTravado: [202] },
+      pokemons: [
+        { id: 201, speciesId: 120, nome: 'Staryu', level: 20, slot: null, shiny: false }, // Depósito normal -> PODE vender
+        { id: 202, speciesId: 120, nome: 'Staryu', level: 20, slot: null, shiny: false }, // Na Coleção -> BLOQUEADO!
+        { id: 203, speciesId: 120, nome: 'Staryu', level: 20, slot: null, shiny: true },  // Shiny -> BLOQUEADO!
+        { id: 204, speciesId: 120, nome: 'Staryu', level: 20, slot: 0, shiny: false },    // Na Equipe -> BLOQUEADO!
+      ],
+    },
+  });
+
+  for (const id of [201, 202, 203, 204]) {
+    sandbox.document.dispatchEvent(
+      new sandbox.CustomEvent('__pih_cmd', {
+        detail: JSON.stringify({ cmd: 'shop.sellPokemon', pokemonId: id }),
+      })
+    );
+  }
+
+  assert.deepEqual(ws.sent, [{ t: 'shop.sellPokemon', pokemonId: 201 }]);
+});
+
+test('Chance de Captura por Pokébola: calcula taxas oficiais por estágio evolutivo (3 estágios, 2 estágios, forma final) e boost 2x', () => {
+  const byId = new Map([
+    [4, { pokeId: 4, name: 'Charmander', evolvesToId: 5 }],
+    [5, { pokeId: 5, name: 'Charmeleon', evolvesToId: 6 }],
+    [6, { pokeId: 6, name: 'Charizard', evolvesToId: null }],
+    [120, { pokeId: 120, name: 'Staryu', evolvesToId: 121 }],
+    [121, { pokeId: 121, name: 'Starmie', evolvesToId: null }],
+    [131, { pokeId: 131, name: 'Lapras', evolvesToId: null }],
+  ]);
+
+  // Charmander (1º de 3 estágios -> fator 2.8669): Poké 0.37%, Ultra 1.46%, Beast 2.93%
+  const charm = calculateSpeciesCatchChances(4, 'Charmander', { byId });
+  assert.equal(charm.stage, 20);
+  assert.equal(charm.balls.find((b) => b.key === 'poke').pct, 0.37);
+  assert.equal(charm.balls.find((b) => b.key === 'ultra').pct, 1.46);
+  assert.equal(charm.balls.find((b) => b.key === 'beast').pct, 2.93);
+
+  // Staryu (2 estágios -> fator 3.5745): Poké piso 0.30%, Great 0.59%, Ultra 1.17%, Beast 2.35%
+  const staryu = calculateSpeciesCatchChances(120, 'Staryu', { byId });
+  assert.equal(staryu.stage, 40);
+  assert.equal(staryu.balls.find((b) => b.key === 'poke').pct, 0.3);
+  assert.equal(staryu.balls.find((b) => b.key === 'great').pct, 0.59);
+  assert.equal(staryu.balls.find((b) => b.key === 'ultra').pct, 1.17);
+  assert.equal(staryu.balls.find((b) => b.key === 'beast').pct, 2.35);
+
+  // Lapras (forma final -> fator 4.4681): Ultra 0.94%, Beast 1.88%; com boost 2x -> Beast 3.76%
+  const lapras = calculateSpeciesCatchChances(131, 'Lapras', { byId });
+  assert.equal(lapras.stage, 100);
+  assert.equal(lapras.balls.find((b) => b.key === 'ultra').pct, 0.94);
+  const lapras2x = calculateSpeciesCatchChances(131, 'Lapras', { byId, boost: 2 });
+  assert.equal(lapras2x.balls.find((b) => b.key === 'beast').pct, 3.76);
+
+  // Hunt com múltiplas espécies
+  const huntRates = getHuntCatchChances(
+    {
+      slug: 'rota-mista',
+      nome: 'Rota Mista',
+      area: 'kanto',
+      especies: [
+        { pokeId: 4, nome: 'Charmander', pontos: 3 },
+        { pokeId: 120, nome: 'Staryu', pontos: 1 },
+      ],
+    },
+    { byId }
+  );
+  assert.equal(huntRates.length, 2);
+  assert.equal(huntRates[0].name, 'Charmander');
+  assert.equal(huntRates[0].spawnPct, 75);
+  assert.equal(huntRates[1].name, 'Staryu');
+  assert.equal(huntRates[1].spawnPct, 25);
 });
