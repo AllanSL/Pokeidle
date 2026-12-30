@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokeIdle Companion — Grind & QoL
 // @namespace    https://pokeidle.io/
-// @version      1.20.1
+// @version      1.20.2
 // @description  Cura automática no Centro Pokémon, retorno à hunt, otimizador de XP, captura por alvo e treino de equipe para pokeidle.io
 // @match        https://pokeidle.io/app*
 // @match        https://www.pokeidle.io/app*
@@ -1122,14 +1122,14 @@
 
 window.addEventListener('DOMContentLoaded', () => {
 /**
- * PokeIdle Companion — Grind & QoL v1.20.1
+ * PokeIdle Companion — Grind & QoL v1.20.2
  * Gerado automaticamente por src/build.mjs
  */
 (() => {
   'use strict';
 
 // --- src/core/constants.js ---
-const VERSION = '1.20.1';const HUD_HOST_ID = 'pih-companion-root';const ECO_STYLE_ID = 'pih-companion-eco-style';const STORAGE_KEYS = {
+const VERSION = '1.20.2';const HUD_HOST_ID = 'pih-companion-root';const ECO_STYLE_ID = 'pih-companion-eco-style';const STORAGE_KEYS = {
   CONFIG: 'pih_companion_config_v1',
   LAST_HUNT: 'pih_companion_last_hunt_v1',
   BENCHMARKS: 'pih_companion_benchmarks_v1',
@@ -8010,6 +8010,18 @@ function createHudController(ctx) {
     refs.sumTargetRow = q('#sum-target-row');
     refs.sumTarget = q('#sum-target');
     refs.foot = q('#pih-foot');
+
+    // Impede que atalhos de teclado do jogo (1..6 troca Pokémon, M abre mapa, etc.)
+    // capturem teclas digitadas dentro dos inputs/selects/textareas do Shadow DOM
+    const stopGameShortcuts = (e) => {
+      const tag = e.target?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target?.isContentEditable) {
+        e.stopPropagation();
+      }
+    };
+    refs.panel.addEventListener('keydown', stopGameShortcuts);
+    refs.panel.addEventListener('keypress', stopGameShortcuts);
+    refs.panel.addEventListener('keyup', stopGameShortcuts);
 
     setupDragging(q('#pih-drag'));
 

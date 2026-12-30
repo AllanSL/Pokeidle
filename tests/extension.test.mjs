@@ -293,7 +293,7 @@ test('Treino de Equipe & Telemetria & Bundles dist/*', () => {
 
   const manifest = JSON.parse(fs.readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
   assert.equal(manifest.version, VERSION);
-  assert.equal(manifest.version, '1.20.1');
+  assert.equal(manifest.version, '1.20.2');
 
   for (const rel of ['dist/page-bridge.js', 'dist/content-early.js', 'dist/content.js', 'dist/pokeidle-companion.user.js']) {
     const code = fs.readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8');
@@ -2037,4 +2037,11 @@ test('Compra Automática de Pokébolas: respeita estoque mínimo, reserva de our
   // 5) Ponte bloqueia compra de Beast Ball (compravel: false)
   ctx.sendBridgeCmd({ cmd: 'shop.buyBall', ballId: 5, qty: 10 });
   assert.equal(ws.sent.length, 1, 'Beast Ball não comprável com ouro deve ser bloqueada na ponte');
+});
+
+test('HUD Shadow DOM: impede propagação de keydown/keypress/keyup em inputs para não disparar atalhos 1..6 do jogo', () => {
+  const hudSrc = fs.readFileSync(new URL('../src/ui/hud.js', import.meta.url), 'utf8');
+  assert.ok(hudSrc.includes("refs.panel.addEventListener('keydown', stopGameShortcuts)"));
+  assert.ok(hudSrc.includes("refs.panel.addEventListener('keypress', stopGameShortcuts)"));
+  assert.ok(hudSrc.includes("refs.panel.addEventListener('keyup', stopGameShortcuts)"));
 });

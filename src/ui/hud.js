@@ -617,6 +617,18 @@ export function createHudController(ctx) {
     refs.sumTarget = q('#sum-target');
     refs.foot = q('#pih-foot');
 
+    // Impede que atalhos de teclado do jogo (1..6 troca Pokémon, M abre mapa, etc.)
+    // capturem teclas digitadas dentro dos inputs/selects/textareas do Shadow DOM
+    const stopGameShortcuts = (e) => {
+      const tag = e.target?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target?.isContentEditable) {
+        e.stopPropagation();
+      }
+    };
+    refs.panel.addEventListener('keydown', stopGameShortcuts);
+    refs.panel.addEventListener('keypress', stopGameShortcuts);
+    refs.panel.addEventListener('keyup', stopGameShortcuts);
+
     setupDragging(q('#pih-drag'));
 
     refs.btnPause.addEventListener('click', () => {

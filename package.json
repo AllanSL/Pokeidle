@@ -1,6 +1,6 @@
 {
   "name": "pokeidle-companion-ext",
-  "version": "1.20.1",
+  "version": "1.20.2",
   "description": "Extensão companion focada em QoL, Grind de XP, Auto-Retorno do Centro Pokémon, Captura por Alvo e Treino de Equipe para pokeidle.io",
   "type": "module",
   "scripts": {
