@@ -1,4 +1,4 @@
-export const VERSION = '1.17.1';
+export const VERSION = '1.19.1';
 export const HUD_HOST_ID = 'pih-companion-root';
 export const ECO_STYLE_ID = 'pih-companion-eco-style';
 
@@ -230,6 +230,10 @@ export const DEFAULT_CONFIG = {
     duplicateScope: 'team', // 'team' | 'collection' | 'both'
     duplicateProtectShiny: true,
     duplicateKeepCount: 1,
+    autoCleanBox: false,
+    cleanBelowRank: 'A', // 'S+' | 'S' | 'A' | 'B' | 'C'
+    cleanProtectPotencia4: true,
+    cleanKeepOnePerSpecies: true,
   },
   extras: {
     autoDailyPass: true,

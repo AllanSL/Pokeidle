@@ -16,6 +16,7 @@ import {
   getPendingBoxUpgradeCount,
   runBoxUpgrades,
 } from '../modules/duplicate-keeper.js';
+import { getBoxCleanupPreview, runBoxCleanup } from '../modules/box-cleaner.js';
 import { applyEcoMode, tickDailyPass, tickFreePrey, hopTopCatchRoute, goNextManualQueueHunt } from '../modules/extras-qol.js';
 import { tickCenterRecovery } from '../modules/center-recovery.js';
 
@@ -32,6 +33,7 @@ export function createHudController(ctx) {
   let lastCompareSig = '';
   let compareIdA = '';
   let compareIdB = '';
+  let cleanConfirmUntil = 0;
   const refs = {};
 
   const toggleBool = (obj, key) => {
@@ -379,6 +381,42 @@ export function createHudController(ctx) {
                 <button class="btn sm primary" id="btn-run-box-up">⬆️ Promover do Box</button>
                 <button class="btn sm" id="btn-run-dup">📦 Guardar Repetidos</button>
               </div>
+            </div>
+
+            <div class="card">
+              <div class="card-title">
+                <span>🧹 Limpeza da Box (Vender Fracos)</span>
+                <span id="lbl-clean-count">0 p/ vender</span>
+              </div>
+              <div class="tog" id="tog-auto-clean">
+                <span>🧹 Vender fracos do Depósito automaticamente</span>
+                <span class="state"></span>
+              </div>
+              <div class="field">
+                <label>Vender Pokémon com Rank abaixo de:</label>
+                <select id="sel-clean-rank">
+                  <option value="S+">Abaixo de S+ (mantém só S+)</option>
+                  <option value="S">Abaixo de S (mantém S e S+)</option>
+                  <option value="A">Abaixo de A (mantém A, S, S+)</option>
+                  <option value="B">Abaixo de B (mantém B+)</option>
+                  <option value="C">Abaixo de C (vende só Rank D)</option>
+                </select>
+              </div>
+              <div class="tog" id="tog-clean-p4">
+                <span>⚡ Proteger Potência P4 e P5</span>
+                <span class="state"></span>
+              </div>
+              <div class="tog" id="tog-clean-keep1">
+                <span>🐾 Manter pelo menos 1 de cada espécie</span>
+                <span class="state"></span>
+              </div>
+              <div class="guide-tip" style="font-size:10.2px">
+                🛡️ <b>Sempre protegidos:</b> Equipe, Coleção, ✨ Shiny, Lendários, Míticos, Megas, Inicial, Nv &gt; 100, Itens/TMs/Refino e Anunciados.
+              </div>
+              <div class="ev" id="lbl-clean-preview" style="font-size:10.6px;color:#94a3b8">
+                Aguardando sincronização do Depósito...
+              </div>
+              <button class="btn sm warn" id="btn-run-clean">🧹 Vender Elegíveis Agora</button>
             </div>
           </div>
 
@@ -790,6 +828,40 @@ export function createHudController(ctx) {
     q('#tog-dup-shiny').addEventListener('click', () => toggleBool(config.team, 'duplicateProtectShiny'));
     q('#btn-run-box-up').addEventListener('click', () => void runBoxUpgrades(ctx, { force: true }));
     q('#btn-run-dup').addEventListener('click', () => void runDuplicateStorage(ctx, { force: true }));
+    q('#tog-auto-clean').addEventListener('click', () => toggleBool(config.team, 'autoCleanBox'));
+    q('#sel-clean-rank').addEventListener('change', (e) => {
+      config.team.cleanBelowRank = e.target.value || 'A';
+      cleanConfirmUntil = 0;
+      ctx.saveConfig();
+      render();
+    });
+    q('#tog-clean-p4').addEventListener('click', () => {
+      cleanConfirmUntil = 0;
+      toggleBool(config.team, 'cleanProtectPotencia4');
+    });
+    q('#tog-clean-keep1').addEventListener('click', () => {
+      cleanConfirmUntil = 0;
+      toggleBool(config.team, 'cleanKeepOnePerSpecies');
+    });
+    q('#btn-run-clean').addEventListener('click', () => {
+      const preview = getBoxCleanupPreview(ctx);
+      if (preview.toSell.length === 0) {
+        cleanConfirmUntil = 0;
+        ctx.setNote(`Nenhum Pokémon elegível abaixo de Rank ${config.team.cleanBelowRank || 'A'} no Depósito.`);
+        render();
+        return;
+      }
+      const now = Date.now();
+      if (now < cleanConfirmUntil) {
+        cleanConfirmUntil = 0;
+        void runBoxCleanup(ctx, { force: true });
+        render();
+        return;
+      }
+      cleanConfirmUntil = now + 6000;
+      ctx.setNote(`⚠️ Clique novamente em 6s para confirmar venda de ${preview.toSell.length} Pokémon!`);
+      render();
+    });
     q('#sel-cmp-a').addEventListener('change', (e) => {
       compareIdA = e.target.value || '';
       renderCompareResult();
@@ -1390,6 +1462,40 @@ export function createHudController(ctx) {
     if (upCount > 0) dupSummary.push(`${upCount} ⬆️ Box`);
     dupSummary.push(dupCount === 1 ? '1 repetido' : `${dupCount} repetidos`);
     q('#lbl-dup-count').textContent = dupSummary.join(' · ');
+
+    // Card: Limpeza da Box (Vender Fracos)
+    setToggleVisual('#tog-auto-clean', config.team.autoCleanBox);
+    setVal('#sel-clean-rank', config.team.cleanBelowRank || 'A');
+    setToggleVisual('#tog-clean-p4', config.team.cleanProtectPotencia4 !== false);
+    setToggleVisual('#tog-clean-keep1', config.team.cleanKeepOnePerSpecies !== false);
+    const cleanPreview = getBoxCleanupPreview(ctx);
+    const sellCount = cleanPreview.toSell.length;
+    const minKeepRk = config.team.cleanBelowRank || 'A';
+    q('#lbl-clean-count').textContent = `${sellCount} p/ vender`;
+    const cleanPreviewEl = q('#lbl-clean-preview');
+    if (cleanPreviewEl) {
+      if (!state.bridge?.hasState) {
+        cleanPreviewEl.textContent = 'Aguardando sincronização do Depósito...';
+      } else {
+        const keepSpTxt =
+          cleanPreview.keptSpeciesGuardCount > 0
+            ? ` · ${cleanPreview.keptSpeciesGuardCount} mantido(s) (único da espécie)`
+            : '';
+        cleanPreviewEl.textContent = `${sellCount} abaixo de Rank ${minKeepRk} p/ vender · ${cleanPreview.keptByRankCount} mantido(s) por Rank · ${cleanPreview.protectedCount} protegido(s)${keepSpTxt}`;
+      }
+    }
+    const cleanBtn = q('#btn-run-clean');
+    if (cleanBtn) {
+      if (cleanConfirmUntil && Date.now() < cleanConfirmUntil && sellCount > 0) {
+        cleanBtn.textContent = `⚠️ Confirmar venda de ${Math.min(sellCount, 40)} Pokémon? (Clique de novo)`;
+      } else {
+        cleanConfirmUntil = 0;
+        cleanBtn.textContent =
+          sellCount > 0
+            ? `🧹 Vender ${Math.min(sellCount, 40)} Elegível(is) Agora`
+            : '🧹 Vender Elegíveis Agora';
+      }
+    }
 
     // Dropdowns do Comparador de Pokémons (A vs B)
     const selCmpA = q('#sel-cmp-a');

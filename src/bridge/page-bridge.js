@@ -165,6 +165,7 @@
     activeId: null,
     huntsLiberadas: [],
     lockedIds: new Set(),
+    captureBoost: 1,
     pokemons: new Map(),
     balls: {},
     ballCatalog: [],
@@ -237,6 +238,27 @@
       const inCol = Boolean(
         p.naColecao || p.colecao || p.travado || gameState.lockedIds.has(String(p.id))
       );
+      const hasRefino =
+        p.refino &&
+        typeof p.refino === 'object' &&
+        Object.values(p.refino).some((v) => Number(v) > 0);
+      let flags = 0;
+      if (p.anunciado) flags |= 1;
+      if (p.ehTeste) flags |= 2;
+      if (p.starter === true) flags |= 4;
+      if (Number(p.heldItemId) > 0) flags |= 8;
+      if (p.mega || p.isMega || p.megaDeDex != null) flags |= 16;
+      if (p.tmElemental || p.zmove || p.zMove || p.tmAoe || p.aoe || hasRefino) flags |= 32;
+      if (
+        p.lendario ||
+        p.mitico ||
+        p.legendary ||
+        p.mythic ||
+        p.rarity === 'LEGENDARY' ||
+        p.rarity === 'MYTHIC'
+      ) {
+        flags |= 64;
+      }
       out[String(p.id)] = [
         p.iv != null ? Number(p.iv) : null,
         p.potencia != null ? Number(p.potencia) : null,
@@ -249,6 +271,7 @@
         p.speciesId ?? null,
         ivsArr,
         inCol ? 1 : 0,
+        flags,
       ];
     }
     return out;
@@ -290,6 +313,7 @@
       centroLivreEm: combatFreeAtLocalMs,
       combatLeftMs: Math.max(0, Math.round(combatFreeAtLocalMs - Date.now())),
       huntsLiberadas: gameState.huntsLiberadas,
+      captureBoost: gameState.captureBoost || 1,
       teamCount: hpInfo.teamCount,
       teamAllDead: hpInfo.allDead,
       teamNeedsHeal: hpInfo.needsHeal,
@@ -726,6 +750,10 @@
     if (Array.isArray(patch.automation?.pokemonTravado)) {
       gameState.lockedIds = new Set(patch.automation.pokemonTravado.map(String));
     }
+    if (patch.loja?.boosts && typeof patch.loja.boosts === 'object') {
+      const capExp = Number(patch.loja.boosts.captura ?? patch.loja.boosts.capture ?? 0);
+      gameState.captureBoost = capExp > Date.now() + serverOffsetMs ? 2 : 1;
+    }
     if (patch.balls && typeof patch.balls === 'object') {
       gameState.balls = { ...gameState.balls, ...patch.balls };
     }
@@ -1008,6 +1036,50 @@
       const slot = Number(req.slot);
       const ok = sendToGameWs({ t: 'ball.throw', ballId, slot });
       emitToContent('__pih_cmd_ack', { cmd: 'ball.throw', ballId, slot, ok });
+    } else if (req.cmd === 'shop.sellPokemon' && req.pokemonId != null) {
+      const pid = Number(req.pokemonId);
+      const pk =
+        gameState.pokemons.get(pid) ||
+        gameState.pokemons.get(String(pid)) ||
+        null;
+      const hasRefino =
+        pk?.refino &&
+        typeof pk.refino === 'object' &&
+        Object.values(pk.refino).some((v) => Number(v) > 0);
+      const inCol = Boolean(
+        pk &&
+          (pk.naColecao || pk.colecao || pk.travado || gameState.lockedIds.has(String(pk.id)))
+      );
+      // Trava de segurança dupla direto na ponte antes de qualquer venda irreversível!
+      const blocked =
+        !pk ||
+        !Number.isInteger(pid) ||
+        pid <= 0 ||
+        pk.slot != null ||
+        inCol ||
+        pk.shiny ||
+        pk.anunciado ||
+        pk.ehTeste ||
+        pk.starter === true ||
+        Number(pk.heldItemId) > 0 ||
+        pk.mega ||
+        pk.isMega ||
+        pk.megaDeDex != null ||
+        pk.lendario ||
+        pk.mitico ||
+        pk.legendary ||
+        pk.mythic ||
+        pk.rarity === 'LEGENDARY' ||
+        pk.rarity === 'MYTHIC' ||
+        pk.tmElemental ||
+        pk.zmove ||
+        pk.zMove ||
+        pk.tmAoe ||
+        pk.aoe ||
+        hasRefino ||
+        Number(pk.level || 1) > 100;
+      const ok = blocked ? false : sendToGameWs({ t: 'shop.sellPokemon', pokemonId: pid });
+      emitToContent('__pih_cmd_ack', { cmd: 'shop.sellPokemon', pokemonId: pid, ok, blocked });
     }
   });
 })();

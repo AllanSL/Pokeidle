@@ -14,6 +14,7 @@ import {
 } from './modules/target-capture.js';
 import { tickTeamRotation, tickAutoEvolve } from './modules/team-trainer.js';
 import { runDuplicateStorage, runBoxUpgrades } from './modules/duplicate-keeper.js';
+import { runBoxCleanup } from './modules/box-cleaner.js';
 import { tickDailyPass, tickFreePrey, applyEcoMode } from './modules/extras-qol.js';
 import { loadSpeciesTypeCatalog } from './modules/hunt-advisor.js';
 import { createHudController } from './ui/hud.js';
@@ -65,6 +66,8 @@ export function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.
     nextEvolveCheckAt: 0,
     lastDuplicateRunAt: 0,
     lastBoxUpgradeAt: 0,
+    lastBoxCleanAt: 0,
+    boxCleanBusy: false,
     failedBoxUpgradeUntil: new Map(),
     duplicateRunBusy: false,
     lastPreyCheckAt: 0,
@@ -84,6 +87,7 @@ export function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.
       centroLivreEm: 0,
       huntsLiberadas: [],
       hunts: [],
+      captureBoost: 1,
       teamCount: 0,
       teamAllDead: false,
       teamNeedsHeal: false,
@@ -108,6 +112,7 @@ export function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.
       evolutions: 0,
       duplicatesStored: 0,
       boxUpgrades: 0,
+      boxSold: 0,
     },
   };
 
@@ -210,6 +215,7 @@ export function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.
     if ('inSpecial' in data) state.bridge.inSpecial = Boolean(data.inSpecial);
     if (data.centroLivreEm != null) state.bridge.centroLivreEm = Number(data.centroLivreEm) || 0;
     if (Array.isArray(data.huntsLiberadas)) state.bridge.huntsLiberadas = data.huntsLiberadas;
+    if (data.captureBoost != null) state.bridge.captureBoost = Number(data.captureBoost) || 1;
     if (Array.isArray(data.hunts) && data.hunts.length > 0) state.bridge.hunts = data.hunts;
     if (data.teamCount != null) state.bridge.teamCount = data.teamCount;
     if ('teamAllDead' in data) state.bridge.teamAllDead = Boolean(data.teamAllDead);
@@ -456,11 +462,12 @@ export function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.
     }, 5000)
   );
 
-  // Loop lento (15s): progressão automática de rota por nível e bônus diários grátis
+  // Loop lento (15s): progressão automática de rota por nível, limpeza da Box e bônus diários grátis
   state.timers.push(
     setInterval(() => {
       if (!state.alive) return;
       void tickAutoAdvanceHunt(ctx);
+      void runBoxCleanup(ctx, { force: false });
       void tickDailyPass(ctx, false);
       void tickFreePrey(ctx, false);
     }, 15000)
