@@ -1457,7 +1457,8 @@ function deepMerge(defaults, saved) {
     }
   }
   return out;
-}function createStorage(win = globalThis.window) {
+}
+function createStorage(win = globalThis.window) {
   const ls = win?.localStorage;
 
   const getRaw = (key) => {
@@ -1991,19 +1992,23 @@ const computeMaxSafeLevel = (trainerLv, pokeLv, margin = 2) => {
   const t = Number.isFinite(trainerLv) ? trainerLv : p;
   const m = Number.isFinite(margin) ? margin : 0;
   return Math.max(1, Math.min(t, p + m));
-};const getMarkerSignature = (btn, regionName) => {
+};
+const getMarkerSignature = (btn, regionName) => {
   const left = btn.style?.left || '';
   const top = btn.style?.top || '';
   const title = btn.getAttribute?.('title') || btn.getAttribute?.('aria-label') || '';
   const level = parseLevel(btn.textContent) ?? 0;
   return `${regionName}::${level}::${left},${top}::${title}`;
-};const isTravelConfirmText = (txt) => {
+};
+const isTravelConfirmText = (txt) => {
   const t = normalizeText(txt);
   return t === 'ir' || t.includes('viajar') || t.includes('cacar') || t.includes('entrar');
-};const isMapModalOpen = (dom) => {
+};
+const isMapModalOpen = (dom) => {
   const modal = dom.getVisibleModal();
   return Boolean(modal && dom.$(SEL.mapBar, modal));
-};function findMapOpenButton(dom) {
+};
+function findMapOpenButton(dom) {
   const byId = dom.$('#btn-mapa');
   if (byId && dom.isInteractable(byId)) return byId;
   return (
@@ -2011,7 +2016,8 @@ const computeMaxSafeLevel = (trainerLv, pokeLv, margin = 2) => {
     dom.findMenuButtonByImg('mapa') ||
     dom.findClickableByText('Mapa')
   );
-}async function openMapModal(ctx) {
+}
+async function openMapModal(ctx) {
   const { dom, isAlive } = ctx;
   if (isMapModalOpen(dom)) return dom.getVisibleModal();
   if (dom.getVisibleModal()) await dom.closeActiveModal();
@@ -2023,14 +2029,16 @@ const computeMaxSafeLevel = (trainerLv, pokeLv, margin = 2) => {
   const modal = await dom.waitFor(() => (isMapModalOpen(dom) ? dom.getVisibleModal() : null), 3600, 90, isAlive);
   if (modal) await dom.sleep(dom.randomDelay(200, 320));
   return modal;
-}async function ensureMapViewMode(dom, modal, modeLabel = 'MAPA') {
+}
+async function ensureMapViewMode(dom, modal, modeLabel = 'MAPA') {
   const btns = dom.$$(SEL.mapViewModeBtns, modal);
   const target = btns.find((b) => normalizeText(b.textContent) === normalizeText(modeLabel));
   if (target && !target.classList.contains('on') && dom.isInteractable(target)) {
     target.click();
     await dom.sleep(dom.randomDelay(180, 280));
   }
-}async function applyMapFilters(
+}
+async function applyMapFilters(
   ctx,
   modal,
   { pokemonTypes = [], useTypeAdvantage = false, onlyUnlocked = true, pokedexFilter = null } = {}
@@ -2123,7 +2131,8 @@ const computeMaxSafeLevel = (trainerLv, pokeLv, margin = 2) => {
       }
     }
   }
-}async function collectMapCandidates(
+}
+async function collectMapCandidates(
   ctx,
   modal,
   { poke = null, maxLevelOverride = null, useTypeAdvantage = false, pokedexFilter = null, ascending = false } = {}
@@ -2172,7 +2181,8 @@ const computeMaxSafeLevel = (trainerLv, pokeLv, margin = 2) => {
 
   candidates.sort((a, b) => (ascending ? a.areaLevel - b.areaLevel : b.areaLevel - a.areaLevel));
   return candidates;
-}async function travelToCandidate(ctx, meta) {
+}
+async function travelToCandidate(ctx, meta) {
   const { config, state, dom, isAlive } = ctx;
   if (!meta) return false;
   if (config.capture.shinyGuard && state.shinyOnScreen) return false;
@@ -2277,9 +2287,11 @@ let speciesMapByName = new Map();
 /**
  * Carrega o catálogo estático de espécies do próprio domínio do jogo (/assets/creatures.json)
  * apenas 1 vez por sessão para obter os tipos reais (type1/type2) de cada Pokémon das hunts.
- */function getSpeciesCatalogSize() {
+ */
+function getSpeciesCatalogSize() {
   return speciesMapById.size;
-}async function loadSpeciesTypeCatalog(fetchFn = globalThis.fetch) {
+}
+async function loadSpeciesTypeCatalog(fetchFn = globalThis.fetch) {
   if (speciesMapById.size > 0) {
     return { byId: speciesMapById, byName: speciesMapByName };
   }
@@ -2334,7 +2346,8 @@ let speciesMapByName = new Map();
 /**
  * Calcula o multiplicador de ataque oficial do pokeidle.io (HUNT_AMP: 0, 0.167, 0.333, 1, 2.5, 5.5)
  * considerando o melhor tipo ofensivo do atacante contra os tipos do defensor.
- */function calcMatchupAmp(attackerTypes, defenderTypes) {
+ */
+function calcMatchupAmp(attackerTypes, defenderTypes) {
   const atks = (attackerTypes || []).map(canonicalizeType).filter(Boolean);
   const defs = (defenderTypes || []).map(canonicalizeType).filter(Boolean);
   if (atks.length === 0 || defs.length === 0) return 1;
@@ -2358,7 +2371,8 @@ let speciesMapByName = new Map();
  * - offMult: média ponderada do multiplicador de dano que o seu Pokémon causa nos selvagens da hunt
  * - defMult: média ponderada do dano que os selvagens causam no seu Pokémon
  * - score: pontuação combinando XP base do nível × velocidade de abate (offMult) ÷ risco defensivo (defMult)
- */function evaluateHuntForPokemon(
+ */
+function evaluateHuntForPokemon(
   hunt,
   poke,
   { byId = speciesMapById, byName = speciesMapByName, focusMode = 'xp', preferTypeAdvantage = true } = {}
@@ -2437,7 +2451,8 @@ let speciesMapByName = new Map();
 
 /**
  * Ranqueia todas as hunts liberadas para o Pokémon ativo (da melhor para a pior).
- */function rankHuntsForPokemon(
+ */
+function rankHuntsForPokemon(
   hunts,
   poke,
   {
@@ -2476,7 +2491,8 @@ let speciesMapByName = new Map();
 /**
  * Lista todas as espécies disponíveis nas hunts liberadas, ordenadas alfabeticamente,
  * associando cada espécie à melhor rota liberada onde ela aparece (maior peso de spawn).
- */function listCatchableTargetSpecies(hunts, { trainerLevel = 1, unlockedSlugs = [] } = {}) {
+ */
+function listCatchableTargetSpecies(hunts, { trainerLevel = 1, unlockedSlugs = [] } = {}) {
   const list = Array.isArray(hunts) ? hunts : [];
   const safeTrainerLv = Math.max(1, Number(trainerLevel) || 1);
   const bySpecies = new Map();
@@ -2522,7 +2538,8 @@ let speciesMapByName = new Map();
 
 /**
  * Encontra a melhor hunt liberada onde uma espécie-alvo aparece.
- */function findHuntForTargetSpecies(
+ */
+function findHuntForTargetSpecies(
   targetSpecies,
   hunts,
   { trainerLevel = 1, unlockedSlugs = [] } = {}
@@ -2536,7 +2553,9 @@ let speciesMapByName = new Map();
 }
 
 // --- src/modules/pokemon-rater.js ---
-const MAX_TOTAL_IV = 186; // 6 stats × 31const RANK_ORDER = ['D', 'C', 'B', 'A', 'S', 'S+'];function meetsMinRank(actualRank, minRank) {
+const MAX_TOTAL_IV = 186; // 6 stats × 31
+const RANK_ORDER = ['D', 'C', 'B', 'A', 'S', 'S+'];
+function meetsMinRank(actualRank, minRank) {
   if (!minRank || minRank === 'any') return true;
   const aIdx = RANK_ORDER.indexOf(actualRank);
   const mIdx = RANK_ORDER.indexOf(minRank);
@@ -2547,7 +2566,8 @@ const MAX_TOTAL_IV = 186; // 6 stats × 31const RANK_ORDER = ['D', 'C', 'B', 'A
 
 /**
  * Extrai a soma total de IVs (0..186) e os 6 IVs individuais quando disponíveis.
- */function extractIvSummary(pk) {
+ */
+function extractIvSummary(pk) {
   if (!pk || typeof pk !== 'object') {
     return { total: null, pct: null, breakdown: null };
   }
@@ -2578,7 +2598,8 @@ const MAX_TOTAL_IV = 186; // 6 stats × 31const RANK_ORDER = ['D', 'C', 'B', 'A
 /**
  * Calcula uma pontuação composta (0..100) e um Rank (S+, S, A, B, C, D) para o Pokémon.
  * Usa a Nota oficial do jogo (`nota`) quando disponível, combinada com IV% (0..186), Qualidade (Q) e Potência (P).
- */function ratePokemonStats(pk) {
+ */
+function ratePokemonStats(pk) {
   if (!pk || typeof pk !== 'object') return null;
 
   const { total: ivTotal, pct: ivPct, breakdown } = extractIvSummary(pk);
@@ -2660,7 +2681,8 @@ const MAX_TOTAL_IV = 186; // 6 stats × 31const RANK_ORDER = ['D', 'C', 'B', 'A
 /**
  * Compara um Pokémon do time com o melhor exemplar da mesma espécie guardado no Box.
  * Retorna mensagem de alerta se houver um exemplar claramente superior no Box.
- */function compareWithBoxBest(teamPk, boxBest) {
+ */
+function compareWithBoxBest(teamPk, boxBest) {
   if (!teamPk || !boxBest || String(teamPk.id) === String(boxBest.id)) return null;
   const cur = ratePokemonStats(teamPk);
   const best = ratePokemonStats(boxBest);
@@ -2689,7 +2711,8 @@ const MAX_TOTAL_IV = 186; // 6 stats × 31const RANK_ORDER = ['D', 'C', 'B', 'A
 
 /**
  * Compara dois Pokémon lado a lado (Nota, Rank, IV Total, 6 IVs individuais, Potência, Qualidade e Nível).
- */function compareTwoPokemons(pkA, pkB) {
+ */
+function compareTwoPokemons(pkA, pkB) {
   if (!pkA || !pkB) return null;
   const rA = ratePokemonStats(pkA);
   const rB = ratePokemonStats(pkB);
@@ -2776,7 +2799,8 @@ const MAX_TOTAL_IV = 186; // 6 stats × 31const RANK_ORDER = ['D', 'C', 'B', 'A
 /**
  * Gera um diagnóstico claro em português explicando POR QUE um Pokémon é bom ou fraco
  * (destacando Potência, Qualidade, IVs e melhores/piores atributos individuais).
- */function diagnosePokemon(pk) {
+ */
+function diagnosePokemon(pk) {
   const rated = ratePokemonStats(pk);
   const reasons = [];
 
@@ -2857,7 +2881,8 @@ function shouldRetreatToSaferRoute(wipeTimestamps, nowMs, maxWipes = 2, windowMi
  * - retorno exato para a última hunt (`lastSlug`)
  * - recuo automático para uma rota mais fraca após wipes repetidos (`retreat: true`)
  * - fallback para a melhor hunt segura do catálogo se nenhuma anterior for conhecida
- */function selectRecoverySlugFromCatalog(
+ */
+function selectRecoverySlugFromCatalog(
   hunts,
   {
     trainerLevel = 1,
@@ -2913,7 +2938,8 @@ function shouldRetreatToSaferRoute(wipeTimestamps, nowMs, maxWipes = 2, windowMi
   // Sem histórico: escolhe a hunt liberada mais alta até o nível do Pokémon ativo
   const safePool = unlocked.filter((h) => h.nivel <= safePokeLv);
   return safePool[0] || unlocked[unlocked.length - 1];
-}function selectRecoveryCandidate(candidates, { lastHunt, lastMeta, pokeLevel, retreat = false } = {}) {
+}
+function selectRecoveryCandidate(candidates, { lastHunt, lastMeta, pokeLevel, retreat = false } = {}) {
   if (!Array.isArray(candidates) || candidates.length === 0) return null;
   const safePokeLv = Number.isFinite(pokeLevel) ? pokeLevel : 1;
 
@@ -2953,7 +2979,8 @@ function shouldRetreatToSaferRoute(wipeTimestamps, nowMs, maxWipes = 2, windowMi
 
   const safeForPoke = candidates.filter((c) => c.areaLevel <= safePokeLv);
   return safeForPoke[0] || candidates[candidates.length - 1];
-}async function healTeamAtCenter(ctx) {
+}
+async function healTeamAtCenter(ctx) {
   const { config, state, dom } = ctx;
   if (!config.centerRecovery.autoHealClick) return false;
 
@@ -2991,14 +3018,16 @@ function shouldRetreatToSaferRoute(wipeTimestamps, nowMs, maxWipes = 2, windowMi
   }
 
   return false;
-}function ensureNativeAutoReturnCheckbox(ctx) {
+}
+function ensureNativeAutoReturnCheckbox(ctx) {
   const { config, dom } = ctx;
   if (!config.centerRecovery.keepNativeAutoReturn) return;
   const chk = dom.$(SEL.autoVoltarHuntChk);
   if (chk && chk.checked === false && dom.isInteractable(chk)) {
     chk.click();
   }
-}async function tickCenterRecovery(ctx, { immediate = false } = {}) {
+}
+async function tickCenterRecovery(ctx, { immediate = false } = {}) {
   const { config, state, dom } = ctx;
   if (!immediate && (config.paused || !config.centerRecovery.enabled)) {
     state.centerDetectedAt = null;
@@ -4213,7 +4242,8 @@ function selectBestBallInDom(ctx, targetBtn) {
  * - 'equilibrar': treina o Pokémon elegível de menor nível, mas resgata (troca pro mais forte) se o HP cair abaixo de rescueHpPct.
  * - 'sazonal': troca para o mais forte que possua o Tipo do Dia Sazonal.
  * - 'meta_nivel': treina o Pokémon ativo até atingir targetLevelCap, depois passa pro próximo abaixo da meta.
- */function chooseNextTeamPokemon(team, active, teamCfg, { trainerLevel = null, huntLevel = 1, dayType = null } = {}) {
+ */
+function chooseNextTeamPokemon(team, active, teamCfg, { trainerLevel = null, huntLevel = 1, dayType = null } = {}) {
   if (!Array.isArray(team) || team.length < 2 || !active) return null;
   const mode = teamCfg?.rotationMode || 'off';
   if (mode === 'off') return null;
@@ -4287,7 +4317,8 @@ function selectBestBallInDom(ctx, targetBtn) {
   }
 
   return null;
-}function evaluateEvolutionDialogRows(rows) {
+}
+function evaluateEvolutionDialogRows(rows) {
   if (!Array.isArray(rows) || rows.length === 0) {
     return { ok: false, reason: 'requisitos não visíveis' };
   }
@@ -4299,7 +4330,8 @@ function selectBestBallInDom(ctx, targetBtn) {
     return { ok: false, reason: `falta ${missing.map((m) => m.text).join(', ')}` };
   }
   return { ok: true, reason: '' };
-}function tickTeamRotation(ctx) {
+}
+function tickTeamRotation(ctx) {
   const { config, state, dom } = ctx;
   if (config.paused || config.team.rotationMode === 'off') return;
   if (state.modalLock || dom.isInSpecialArena()) return;
@@ -4329,7 +4361,8 @@ function selectBestBallInDom(ctx, targetBtn) {
   state.stats.teamSwaps++;
   ctx.pushEvent('info', decision.reason);
   ctx.setNote(decision.reason);
-}async function tickAutoEvolve(ctx) {
+}
+async function tickAutoEvolve(ctx) {
   const { config, state, dom } = ctx;
   if (config.paused || !config.team.autoEvolve) return;
   if (state.modalLock || dom.getVisibleModal() || dom.isInSpecialArena() || state.shinyOnScreen) return;
@@ -4390,7 +4423,8 @@ function selectBestBallInDom(ctx, targetBtn) {
 }
 
 // --- src/modules/duplicate-keeper.js ---
-const pauseMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));const DUPLICATE_CRITERIA = {
+const pauseMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const DUPLICATE_CRITERIA = {
   rank: 'Melhor Rank / Nota',
   iv: 'Maior IV (%)',
   level: 'Maior Nível',
@@ -4423,7 +4457,8 @@ function getMetricVector(pk, criterion) {
   }
   // default: 'rank'
   return [rankScore, nota, ivTotal, potencia, level];
-}function comparePokemonsByCriterion(a, b, criterion = 'rank') {
+}
+function comparePokemonsByCriterion(a, b, criterion = 'rank') {
   const va = getMetricVector(a, criterion);
   const vb = getMetricVector(b, criterion);
   for (let i = 0; i < va.length; i++) {
@@ -4443,7 +4478,8 @@ function formatMetricSummary(pk, criterion) {
 /**
  * Planeja quais Pokémon repetidos devem ser guardados (enviados ao Depósito),
  * mantendo sempre o(s) mais forte(s) conforme o critério escolhido.
- */function planDuplicateStorage({
+ */
+function planDuplicateStorage({
   teamDetails = [],
   collectionDetails = [],
   activeId = null,
@@ -4554,7 +4590,8 @@ function formatMetricSummary(pk, criterion) {
     actions,
     totalDuplicates: actions.length,
   };
-}function getPendingDuplicateCount(ctx) {
+}
+function getPendingDuplicateCount(ctx) {
   const { config, state } = ctx;
   const plan = planDuplicateStorage({
     teamDetails: state.bridge?.teamDetails || [],
@@ -4568,7 +4605,8 @@ function formatMetricSummary(pk, criterion) {
     },
   });
   return plan.totalDuplicates;
-}async function runDuplicateStorage(ctx, { force = false } = {}) {
+}
+async function runDuplicateStorage(ctx, { force = false } = {}) {
   const { config, state, dom, sendBridgeCmd } = ctx;
   if (!state.alive) return { moved: 0 };
   if (!force && (config.paused || !config.team.autoStoreDuplicates)) return { moved: 0 };
@@ -4676,7 +4714,8 @@ function formatMetricSummary(pk, criterion) {
  * Planeja promoções automáticas da Box/Coleção para a Equipe:
  * para cada Pokémon na Equipe, verifica se existe um exemplar da MESMA espécie
  * fora da equipe (Box/Depósito/Coleção) estritamente mais forte segundo o critério escolhido.
- */function planBoxUpgradesForTeam({
+ */
+function planBoxUpgradesForTeam({
   teamDetails = [],
   boxCandidates = [],
   activeId = null,
@@ -4795,7 +4834,8 @@ function getActiveSkipBoxIds(state) {
     else map.delete(id);
   }
   return skip;
-}function getPendingBoxUpgradeCount(ctx) {
+}
+function getPendingBoxUpgradeCount(ctx) {
   const { config, state } = ctx;
   const plan = planBoxUpgradesForTeam({
     teamDetails: state.bridge?.teamDetails || [],
@@ -4808,7 +4848,8 @@ function getActiveSkipBoxIds(state) {
     },
   });
   return plan.totalUpgrades;
-}async function runBoxUpgrades(ctx, { force = false } = {}) {
+}
+async function runBoxUpgrades(ctx, { force = false } = {}) {
   const { config, state, dom, sendBridgeCmd } = ctx;
   if (!state.alive) return { upgraded: 0 };
   if (!force && (config.paused || !config.team.autoUpgradeFromBox)) return { upgraded: 0 };
@@ -4953,7 +4994,8 @@ function applyEcoMode(doc, enabled) {
     }
   `;
   (doc.head || doc.documentElement).appendChild(style);
-}async function tickDailyPass(ctx, force = false) {
+}
+async function tickDailyPass(ctx, force = false) {
   const { config, state, dom, storage } = ctx;
   if (!force && (config.paused || !config.extras.autoDailyPass)) return;
   if (state.modalLock || dom.isInSpecialArena() || state.shinyOnScreen) return;
@@ -4992,7 +5034,8 @@ function applyEcoMode(doc, enabled) {
       await dom.closeActiveModal();
     }
   }, { force });
-}async function tickFreePrey(ctx, force = false) {
+}
+async function tickFreePrey(ctx, force = false) {
   const { config, state, dom, storage } = ctx;
   if (!force && (config.paused || !config.extras.autoFreePrey)) return;
   if (state.modalLock || dom.isInSpecialArena() || state.shinyOnScreen) return;
@@ -5067,7 +5110,8 @@ function applyEcoMode(doc, enabled) {
       await dom.closeActiveModal();
     }
   }, { force });
-}async function hopTopCatchRoute(ctx, force = false) {
+}
+async function hopTopCatchRoute(ctx, force = false) {
   const { state, dom } = ctx;
   return ctx.withModalLock('Top Catch Hop', async () => {
     const poke = dom.getActivePokemon();
@@ -5103,7 +5147,8 @@ function applyEcoMode(doc, enabled) {
     }
     return ok;
   }, { force });
-}async function goNextManualQueueHunt(ctx) {
+}
+async function goNextManualQueueHunt(ctx) {
   const { config, state, dom, storage } = ctx;
   const entries = parseManualQueue(config.extras.manualQueueText);
   if (entries.length === 0) {
@@ -6101,6 +6146,18 @@ const INLINE_CSS = `
     font-size: 10.5px;
     padding: 2px 6px;
   }
+  .${BADGE_CLASS}.pih-box-corner-right {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    margin-left: 0;
+    z-index: 4;
+    pointer-events: auto;
+    backdrop-filter: blur(3px);
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.6);
+    font-size: 10.5px;
+    padding: 2px 6px;
+  }
 `;
 
 function ensureInlineStyles(doc) {
@@ -6141,7 +6198,8 @@ function ensureObserverOn(key, node, onChange, opts = { childList: true, subtree
   });
   observer.observe(node, opts);
   overlayObservers.set(key, { node, observer });
-}function clearGameOverlays(doc) {
+}
+function clearGameOverlays(doc) {
   disconnectOverlayObservers();
   if (!doc) return;
   isMutating = true;
@@ -6247,7 +6305,8 @@ function getSpacedText(el) {
     if (parts.length > 0) return parts.join(' ').replace(/\s+/g, ' ').trim();
   }
   return String(el.textContent || '').replace(/\s+/g, ' ').trim();
-}function parseCardStatsFromText(rawText) {
+}
+function parseCardStatsFromText(rawText) {
   const txt = String(rawText || '').replace(/\s+/g, ' ').trim();
   if (!txt || txt.length > 420) return null;
 
@@ -6270,7 +6329,7 @@ function getSpacedText(el) {
   return { iv, potencia, qualidade, nota };
 }
 
-function placeCornerBadge(doc, dom, el, rated, pk, { inlineHost = null } = {}) {
+function placeCornerBadge(doc, dom, el, rated, pk, { inlineHost = null, alignRight = false } = {}) {
   const tooltip = buildTooltip(rated, null, pk);
   // Em linhas horizontais baixas (ex: painel CAPTURAS), insere inline logo após o pill "N X,XXX" para nunca sobrepor P/IV!
   if (inlineHost) {
@@ -6287,9 +6346,10 @@ function placeCornerBadge(doc, dom, el, rated, pk, { inlineHost = null } = {}) {
   } catch {
     // ignore
   }
+  const posCls = alignRight ? 'pih-box-corner-right' : 'pih-box-corner';
   upsertBadge(doc, el, 'box-rank', {
     text: `Rank ${rated.rank}`,
-    cls: `${rated.tierClass} pih-box-corner`,
+    cls: `${rated.tierClass} ${posCls}`,
     title: tooltip,
   });
 }
@@ -6445,8 +6505,25 @@ function syncBoxModalBadges(ctx, doc, reSync) {
           isHorizontalRow = true;
         }
       }
+      const hasSpriteImg = Boolean(bestCard.el.querySelector?.('img'));
+      let inlineHost = isHorizontalRow ? pill.parentElement : null;
+      // No Mercado da Comunidade (bloco sem <img>), coloca inline logo ao lado de "Nv 100"
+      // para NUNCA tampar nomes longos (ex: "Furious Magmar") nem tipos!
+      if (!inlineHost && !hasSpriteImg) {
+        const subEls = dom.$$('div, span, p, small', bestCard.el);
+        const lvEl = subEls.find((el) => {
+          if (el.children && el.children.length > 0) return false;
+          return /^Nv\.?\s*[\d.,]+$/i.test(String(el.textContent || '').trim());
+        });
+        if (lvEl) {
+          inlineHost = lvEl;
+        } else if (pill.parentElement) {
+          inlineHost = pill.parentElement;
+        }
+      }
       placeCornerBadge(doc, dom, bestCard.el, rated, bestCard.parsed, {
-        inlineHost: isHorizontalRow ? pill.parentElement : null,
+        inlineHost,
+        alignRight: false,
       });
     }
   }
@@ -6459,7 +6536,8 @@ function syncBoxModalBadges(ctx, doc, reSync) {
 /**
  * Injeta e mantém estáveis (via MutationObserver síncrono antes do repaint) os selos de Rank (S+..D)
  * na barra da equipe (#time), no Pokémon ativo (#ativo-card), na Box/Coleção/Depósito e o multiplicador em #hud-hunt.
- */function syncGameOverlays(ctx) {
+ */
+function syncGameOverlays(ctx) {
   const { config, state, dom } = ctx;
   const doc = dom.doc;
   if (!doc) return;

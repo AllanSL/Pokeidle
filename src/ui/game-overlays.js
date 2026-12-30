@@ -48,6 +48,18 @@ const INLINE_CSS = `
     font-size: 10.5px;
     padding: 2px 6px;
   }
+  .${BADGE_CLASS}.pih-box-corner-right {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    margin-left: 0;
+    z-index: 4;
+    pointer-events: auto;
+    backdrop-filter: blur(3px);
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.6);
+    font-size: 10.5px;
+    padding: 2px 6px;
+  }
 `;
 
 function ensureInlineStyles(doc) {
@@ -221,7 +233,7 @@ export function parseCardStatsFromText(rawText) {
   return { iv, potencia, qualidade, nota };
 }
 
-function placeCornerBadge(doc, dom, el, rated, pk, { inlineHost = null } = {}) {
+function placeCornerBadge(doc, dom, el, rated, pk, { inlineHost = null, alignRight = false } = {}) {
   const tooltip = buildTooltip(rated, null, pk);
   // Em linhas horizontais baixas (ex: painel CAPTURAS), insere inline logo após o pill "N X,XXX" para nunca sobrepor P/IV!
   if (inlineHost) {
@@ -238,9 +250,10 @@ function placeCornerBadge(doc, dom, el, rated, pk, { inlineHost = null } = {}) {
   } catch {
     // ignore
   }
+  const posCls = alignRight ? 'pih-box-corner-right' : 'pih-box-corner';
   upsertBadge(doc, el, 'box-rank', {
     text: `Rank ${rated.rank}`,
-    cls: `${rated.tierClass} pih-box-corner`,
+    cls: `${rated.tierClass} ${posCls}`,
     title: tooltip,
   });
 }
@@ -396,8 +409,25 @@ function syncBoxModalBadges(ctx, doc, reSync) {
           isHorizontalRow = true;
         }
       }
+      const hasSpriteImg = Boolean(bestCard.el.querySelector?.('img'));
+      let inlineHost = isHorizontalRow ? pill.parentElement : null;
+      // No Mercado da Comunidade (bloco sem <img>), coloca inline logo ao lado de "Nv 100"
+      // para NUNCA tampar nomes longos (ex: "Furious Magmar") nem tipos!
+      if (!inlineHost && !hasSpriteImg) {
+        const subEls = dom.$$('div, span, p, small', bestCard.el);
+        const lvEl = subEls.find((el) => {
+          if (el.children && el.children.length > 0) return false;
+          return /^Nv\.?\s*[\d.,]+$/i.test(String(el.textContent || '').trim());
+        });
+        if (lvEl) {
+          inlineHost = lvEl;
+        } else if (pill.parentElement) {
+          inlineHost = pill.parentElement;
+        }
+      }
       placeCornerBadge(doc, dom, bestCard.el, rated, bestCard.parsed, {
-        inlineHost: isHorizontalRow ? pill.parentElement : null,
+        inlineHost,
+        alignRight: false,
       });
     }
   }
