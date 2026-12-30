@@ -14,6 +14,29 @@ export function isCatalogHuntUnlocked(hunt, trainerLevel = 0, unlockedSlugs = []
 let speciesCachePromise = null;
 let speciesMapById = new Map();
 let speciesMapByName = new Map();
+let speciesParentOf = new Set();
+
+export const CATCH_STAGE_FACTOR = Object.freeze({ 20: 2.8669, 40: 3.5745, 100: 4.4681 });
+export const BRANCHED_EVOLUTIONS = Object.freeze({
+  44: [45, 182], // Gloom -> Vileplume / Bellossom
+  61: [62, 186], // Poliwhirl -> Poliwrath / Politoed
+  79: [80, 199], // Slowpoke -> Slowbro / Slowking
+  133: [134, 135, 136, 196, 197, 470, 471, 700], // Eevee
+  236: [106, 107, 237], // Tyrogue
+  265: [266, 268], // Wurmple
+  281: [282, 475], // Kirlia
+  290: [291, 292], // Nincada
+  361: [362, 478], // Snorunt
+  366: [367, 368], // Clamperl
+});
+
+export const CATCH_BALL_DEFS = Object.freeze([
+  { ballId: 1, key: 'poke', short: 'P', dot: '🔴', label: 'Poké Ball', eff: 1 },
+  { ballId: 2, key: 'great', short: 'G', dot: '🔵', label: 'Great Ball', eff: 2 },
+  { ballId: 3, key: 'super', short: 'S', dot: '🟢', label: 'Super Ball', eff: 3 },
+  { ballId: 4, key: 'ultra', short: 'U', dot: '🟡', label: 'Ultra Ball', eff: 4 },
+  { ballId: 5, key: 'beast', short: 'B', dot: '🟣', label: 'Beast Ball', eff: 8 },
+]);
 
 /**
  * Carrega o catálogo estático de espécies do próprio domínio do jogo (/assets/creatures.json)
@@ -21,6 +44,13 @@ let speciesMapByName = new Map();
  */
 export function getSpeciesCatalogSize() {
   return speciesMapById.size;
+}
+
+export function getSpeciesRarity(speciesId, name = '') {
+  const byId = speciesId != null ? speciesMapById.get(Number(speciesId)) : null;
+  if (byId?.rarity) return byId.rarity;
+  const byName = name ? speciesMapByName.get(normalizeText(name)) : null;
+  return byName?.rarity || '';
 }
 
 export async function loadSpeciesTypeCatalog(fetchFn = globalThis.fetch) {
@@ -43,6 +73,7 @@ export async function loadSpeciesTypeCatalog(fetchFn = globalThis.fetch) {
     );
     const byId = new Map();
     const byName = new Map();
+    const parentOf = new Set();
     for (const part of results) {
       const list = part?.creatures;
       if (!Array.isArray(list)) continue;
@@ -50,10 +81,13 @@ export async function loadSpeciesTypeCatalog(fetchFn = globalThis.fetch) {
         if (!c) continue;
         const types = [canonicalizeType(c.type1), canonicalizeType(c.type2)].filter(Boolean);
         if (types.length === 0) continue;
+        const evolvesToId = c.evolvesToId != null && Number(c.evolvesToId) > 0 ? Number(c.evolvesToId) : null;
         const entry = {
           pokeId: c.pokeId != null ? Number(c.pokeId) : null,
           name: String(c.name || ''),
           types,
+          rarity: String(c.rarity || '').toUpperCase(),
+          evolvesToId,
         };
         if (entry.pokeId != null && !Number.isNaN(entry.pokeId)) {
           byId.set(entry.pokeId, entry);
@@ -61,15 +95,20 @@ export async function loadSpeciesTypeCatalog(fetchFn = globalThis.fetch) {
         if (entry.name) {
           byName.set(normalizeText(entry.name), entry);
         }
+        if (evolvesToId) parentOf.add(evolvesToId);
       }
+    }
+    for (const targets of Object.values(BRANCHED_EVOLUTIONS)) {
+      for (const tId of targets) parentOf.add(Number(tId));
     }
     if (byId.size > 0) {
       speciesMapById = byId;
       speciesMapByName = byName;
+      speciesParentOf = parentOf;
     } else {
       speciesCachePromise = null;
     }
-    return { byId: speciesMapById, byName: speciesMapByName };
+    return { byId: speciesMapById, byName: speciesMapByName, parentOf: speciesParentOf };
   })();
 
   return speciesCachePromise;
@@ -282,4 +321,122 @@ export function findHuntForTargetSpecies(
   const exact = all.find((s) => s.norm === norm);
   if (exact) return exact;
   return all.find((s) => s.norm.includes(norm) || norm.includes(s.norm)) || null;
+}
+
+/**
+ * Calcula a chance oficial de captura por Pokébola (Poké, Great, Super, Ultra, Beast)
+ * para uma espécie, seguindo a fórmula oficial do pokeidle.io:
+ *   base = 0.0075 * (eficiência / fatorEstágio) * 1.4
+ *   chance = min(0.10, max(0.003, base) * boost)
+ */
+export function calculateSpeciesCatchChances(
+  speciesId,
+  speciesName = '',
+  { boost = 1, byId = speciesMapById, byName = speciesMapByName, parentOf = speciesParentOf } = {}
+) {
+  const esp =
+    (speciesId != null && byId?.get(Number(speciesId))) ||
+    (speciesName && byName?.get(normalizeText(speciesName))) ||
+    null;
+
+  const pokeId = Number(esp?.pokeId ?? speciesId);
+  const effectiveParentOf =
+    parentOf && parentOf.size > 0
+      ? parentOf
+      : (() => {
+          const s = new Set();
+          if (byId instanceof Map) {
+            for (const c of byId.values()) {
+              if (c?.evolvesToId) s.add(Number(c.evolvesToId));
+            }
+          }
+          for (const arr of Object.values(BRANCHED_EVOLUTIONS)) {
+            for (const t of arr) s.add(Number(t));
+          }
+          return s;
+        })();
+
+  const branches = BRANCHED_EVOLUTIONS[pokeId] || [];
+  const nextIds = [esp?.evolvesToId, ...branches].filter((id) => Number(id) > 0);
+  const firstOfThree =
+    Number.isFinite(pokeId) &&
+    !effectiveParentOf.has(pokeId) &&
+    nextIds.some((nextId) => {
+      const next = byId?.get(Number(nextId));
+      return Number(next?.evolvesToId) > 0 || Boolean(BRANCHED_EVOLUTIONS[nextId]?.length);
+    });
+
+  const stage = firstOfThree ? 20 : nextIds.length > 0 ? 40 : 100;
+  const stageLabel =
+    stage === 20 ? '1º de 3 estágios' : stage === 40 ? 'evolui' : 'forma final / único';
+  const factor = CATCH_STAGE_FACTOR[stage];
+  const safeBoost = Number.isFinite(Number(boost)) && Number(boost) > 0 ? Number(boost) : 1;
+
+  const balls = CATCH_BALL_DEFS.map((b) => {
+    const base = 0.0075 * (b.eff / factor) * 1.4;
+    const chance = Math.min(0.1, Math.max(0.003, base) * safeBoost);
+    const pct = Math.round(chance * 10000) / 100; // ex: 1.46 (%)
+    const pctText = `${pct.toFixed(2).replace('.', ',')}%`;
+    const avgThrows = chance > 0 ? Math.round(1 / chance) : null;
+    return {
+      ...b,
+      chance,
+      pct,
+      pctText,
+      avgThrows,
+    };
+  });
+
+  return {
+    pokeId: Number.isFinite(pokeId) ? pokeId : null,
+    name: esp?.name || speciesName || '',
+    stage,
+    stageLabel,
+    boost: safeBoost,
+    balls,
+  };
+}
+
+/**
+ * Retorna a lista de espécies da hunt atual com suas chances exatas de captura por Pokébola.
+ */
+export function getHuntCatchChances(
+  huntObj,
+  { boost = 1, byId = speciesMapById, byName = speciesMapByName, parentOf = speciesParentOf } = {}
+) {
+  if (!huntObj) return [];
+  if (String(huntObj.area || '').toLowerCase() === 'outland') return [];
+
+  const rawList =
+    Array.isArray(huntObj.especies) && huntObj.especies.length > 0
+      ? huntObj.especies
+      : huntObj.nome
+      ? [{ pokeId: null, nome: huntObj.nome, pontos: 1 }]
+      : [];
+
+  const totalPoints = rawList.reduce((acc, e) => acc + Math.max(1, Number(e?.pontos) || 1), 0) || 1;
+  const seen = new Set();
+  const out = [];
+
+  for (const sp of [...rawList].sort((a, b) => (Number(b?.pontos) || 1) - (Number(a?.pontos) || 1))) {
+    const key = sp?.pokeId != null ? `id:${sp.pokeId}` : `nm:${normalizeText(sp?.nome || '')}`;
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+
+    const w = Math.max(1, Number(sp?.pontos) || 1);
+    const spawnPct = Math.round((w / totalPoints) * 100);
+    const calc = calculateSpeciesCatchChances(sp?.pokeId, sp?.nome || '', {
+      boost,
+      byId,
+      byName,
+      parentOf,
+    });
+    out.push({
+      ...calc,
+      name: sp?.nome || calc.name || 'Pokémon',
+      spawnPct,
+    });
+  }
+
+  return out;
 }

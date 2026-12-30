@@ -1,6 +1,6 @@
 import { SEL } from '../core/constants.js';
 import { ratePokemonStats, compareWithBoxBest, diagnosePokemon } from '../modules/pokemon-rater.js';
-import { evaluateHuntForPokemon } from '../modules/hunt-advisor.js';
+import { evaluateHuntForPokemon, getHuntCatchChances } from '../modules/hunt-advisor.js';
 
 const INLINE_STYLE_ID = 'pih-inline-badges-style';
 const BADGE_CLASS = 'pih-inline-badge';
@@ -36,6 +36,41 @@ const INLINE_CSS = `
   .${BADGE_CLASS}.mult-good { background: rgba(34, 197, 94, 0.24); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.6); }
   .${BADGE_CLASS}.mult-ok { background: rgba(148, 163, 184, 0.2); color: #e2e8f0; border: 1px solid rgba(148, 163, 184, 0.45); }
   .${BADGE_CLASS}.mult-bad { background: rgba(239, 68, 68, 0.26); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.65); }
+  .${BADGE_CLASS}.catch-strip {
+    position: absolute;
+    display: inline-flex;
+    align-items: center;
+    background: rgba(20, 14, 24, 0.88);
+    color: #f1f5f9;
+    border: 1px solid rgba(168, 130, 150, 0.45);
+    border-radius: 8px;
+    box-shadow: 0 3px 10px rgba(0, 0, 0, 0.55);
+    backdrop-filter: blur(4px);
+    gap: 6px;
+    margin-left: 0;
+    padding: 4px 9px;
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1.25;
+    flex-wrap: wrap;
+    max-width: calc(100% - 220px);
+    pointer-events: auto;
+  }
+  .${BADGE_CLASS}.catch-strip .cb-mult {
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-size: 10.5px;
+    font-weight: 800;
+  }
+  .${BADGE_CLASS}.catch-strip .cb-mult.mult-good { background: rgba(34, 197, 94, 0.24); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.6); }
+  .${BADGE_CLASS}.catch-strip .cb-mult.mult-ok { background: rgba(148, 163, 184, 0.2); color: #e2e8f0; border: 1px solid rgba(148, 163, 184, 0.45); }
+  .${BADGE_CLASS}.catch-strip .cb-mult.mult-bad { background: rgba(239, 68, 68, 0.26); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.65); }
+  .${BADGE_CLASS}.catch-strip .cb-sp { color: #fde68a; font-weight: 800; }
+  .${BADGE_CLASS}.catch-strip .cb-poke { color: #fca5a5; }
+  .${BADGE_CLASS}.catch-strip .cb-great { color: #7dd3fc; }
+  .${BADGE_CLASS}.catch-strip .cb-super { color: #86efac; }
+  .${BADGE_CLASS}.catch-strip .cb-ultra { color: #fde047; }
+  .${BADGE_CLASS}.catch-strip .cb-beast { color: #e9d5ff; }
   .${BADGE_CLASS}.pih-box-corner {
     position: absolute;
     top: 6px;
@@ -555,36 +590,119 @@ export function syncGameOverlays(ctx) {
       }
     }
 
-    // 3) Multiplicador elemental da Hunt atual como irmão logo após #hud-hunt (sem alterar textContent de #hud-hunt!)
+    // 3) Faixa flutuante ao lado de #hud-hunt (sobre o <canvas>!) com Multiplicador Elemental + Chances de Captura por Pokébola
     if (hudHuntEl && hudHuntEl.parentElement) {
       const parent = hudHuntEl.parentElement;
+      // Remove eventual selo antigo separado
+      removeBadge(parent, 'hunt-mult');
+
+      const huntVisible = dom.isVisible(hudHuntEl);
       const currentSlug = state.bridge?.huntSlug;
-      const huntObj = currentSlug ? (state.bridge?.hunts || []).find((h) => h.slug === currentSlug) : null;
+      const domHunt = dom.getCurrentHunt();
+      const huntObj =
+        (currentSlug ? (state.bridge?.hunts || []).find((h) => h.slug === currentSlug) : null) ||
+        (domHunt?.targetName
+          ? {
+              slug: currentSlug || domHunt.targetName,
+              nome: domHunt.targetName,
+              nivel: domHunt.targetLevel || 1,
+              especies: [{ pokeId: null, nome: domHunt.targetName, pontos: 1 }],
+            }
+          : null);
       const activePoke = dom.getActivePokemon();
 
-      if (huntObj && activePoke && !state.bridge?.noCentro) {
-        const ev = evaluateHuntForPokemon(huntObj, activePoke, {
-          focusMode: config.grind.focusMode,
-          preferTypeAdvantage: true,
-        });
-        const cls = ev.offMult >= 2 ? 'mult-good' : ev.offMult < 1 ? 'mult-bad' : 'mult-ok';
-        const title = `Dano do seu ${activePoke.name} nesta hunt: ${ev.offMult}× (dano recebido: ${ev.defMult}×)`;
-        const text = `${ev.offMult}×`;
-        const sig = `${text}|${cls}|${title}`;
-        let badge = parent.querySelector(`.${BADGE_CLASS}[data-pih-slot="hunt-mult"]`);
-        if (!badge || badge.dataset.pihSig !== sig) {
-          if (!badge) {
-            badge = doc.createElement('span');
-            badge.dataset.pihSlot = 'hunt-mult';
-            hudHuntEl.insertAdjacentElement('afterend', badge);
+      const catchList =
+        huntVisible && huntObj && !state.bridge?.noCentro
+          ? getHuntCatchChances(huntObj, { boost: state.bridge?.captureBoost || 1 })
+          : [];
+
+      if (huntVisible && huntObj && !state.bridge?.noCentro && (activePoke || catchList.length > 0)) {
+        const partsHtml = [];
+        const tooltipLines = [];
+
+        if (activePoke) {
+          const ev = evaluateHuntForPokemon(huntObj, activePoke, {
+            focusMode: config.grind.focusMode,
+            preferTypeAdvantage: true,
+          });
+          const cls = ev.offMult >= 2 ? 'mult-good' : ev.offMult < 1 ? 'mult-bad' : 'mult-ok';
+          partsHtml.push(`<span class="cb-mult ${cls}">${ev.offMult}×</span>`);
+          tooltipLines.push(
+            `⚔️ Dano do seu ${activePoke.name} nesta hunt: ${ev.offMult}× (recebido: ${ev.defMult}×)`
+          );
+        }
+
+        if (catchList.length > 0) {
+          const uniqueStages = new Set(catchList.map((c) => c.stage));
+          const showPerSpecies = catchList.length > 1 && uniqueStages.size > 1;
+          const boostTag = (state.bridge?.captureBoost || 1) > 1 ? ` (${state.bridge.captureBoost}×)` : '';
+
+          tooltipLines.push(`🎯 Chance de Captura na Rota${boostTag}:`);
+          for (const sp of catchList) {
+            const spHeader =
+              catchList.length > 1
+                ? `• ${sp.name} (${sp.stageLabel} · ${sp.spawnPct}% spawn):`
+                : `• ${sp.name} (${sp.stageLabel}):`;
+            tooltipLines.push(spHeader);
+            tooltipLines.push(
+              '  ' +
+                sp.balls
+                  .map((b) => `${b.dot} ${b.label}: ${b.pctText} (~${b.avgThrows} bolas)`)
+                  .join('\n  ')
+            );
           }
-          badge.className = `${BADGE_CLASS} ${cls}`;
-          badge.textContent = text;
-          badge.title = title;
-          badge.dataset.pihSig = sig;
+
+          const formatBallsHtml = (sp, includeName = false) => {
+            const prefix = includeName ? `<span class="cb-sp">${sp.name}:</span> ` : '';
+            return (
+              prefix +
+              sp.balls
+                .map((b) => `<span class="cb-${b.key}">${b.dot}${b.pctText}</span>`)
+                .join(' ')
+            );
+          };
+
+          const catchHtml = showPerSpecies
+            ? catchList.slice(0, 3).map((sp) => formatBallsHtml(sp, true)).join(' <span style="opacity:.45">|</span> ')
+            : `🎯 ${formatBallsHtml(catchList[0], false)}${boostTag ? ` <span class="cb-sp">${boostTag}</span>` : ''}`;
+          partsHtml.push(catchHtml);
+        }
+
+        const html = partsHtml.join(' ');
+        const tooltip = tooltipLines.join('\n');
+
+        // Posiciona exatamente ao lado direito de #hud-hunt (e acima do <canvas>, respeitando o mesmo z-index de #hud-hunt!)
+        const topPx = Number.isFinite(hudHuntEl.offsetTop) ? hudHuntEl.offsetTop : 10;
+        const leftPx =
+          (Number.isFinite(hudHuntEl.offsetLeft) ? hudHuntEl.offsetLeft : 10) +
+          (Number.isFinite(hudHuntEl.offsetWidth) && hudHuntEl.offsetWidth > 0 ? hudHuntEl.offsetWidth + 8 : 168);
+        let zIdx = 12;
+        try {
+          const cs = dom.win?.getComputedStyle?.(hudHuntEl);
+          const parsedZ = cs && cs.zIndex !== 'auto' ? parseInt(cs.zIndex, 10) : NaN;
+          if (Number.isFinite(parsedZ) && parsedZ > 0) zIdx = parsedZ;
+        } catch {
+          // ignore
+        }
+
+        const sig = `${html}|${tooltip}|${topPx}|${leftPx}|${zIdx}`;
+        let catchEl = parent.querySelector(`.${BADGE_CLASS}[data-pih-slot="hunt-catch"]`);
+        if (!catchEl || catchEl.dataset.pihSig !== sig) {
+          if (!catchEl) {
+            catchEl = doc.createElement('div');
+            catchEl.dataset.pihSlot = 'hunt-catch';
+            hudHuntEl.insertAdjacentElement('afterend', catchEl);
+          }
+          catchEl.className = `${BADGE_CLASS} catch-strip`;
+          catchEl.style.top = `${topPx}px`;
+          catchEl.style.left = `${leftPx}px`;
+          catchEl.style.zIndex = String(zIdx);
+          catchEl.innerHTML = html;
+          catchEl.title = tooltip;
+          catchEl.dataset.pihSig = sig;
         }
       } else {
-        removeBadge(parent, 'hunt-mult');
+        removeBadge(parent, 'hunt-catch');
       }
     }
     // 4) Selos de Rank dentro de modais abertos (Box / Depósito / Coleção / Mochila)
