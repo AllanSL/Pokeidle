@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokeIdle Companion — Grind & QoL
 // @namespace    https://pokeidle.io/
-// @version      1.20.2
+// @version      1.21.1
 // @description  Cura automática no Centro Pokémon, retorno à hunt, otimizador de XP, captura por alvo e treino de equipe para pokeidle.io
 // @match        https://pokeidle.io/app*
 // @match        https://www.pokeidle.io/app*
@@ -1122,14 +1122,14 @@
 
 window.addEventListener('DOMContentLoaded', () => {
 /**
- * PokeIdle Companion — Grind & QoL v1.20.2
+ * PokeIdle Companion — Grind & QoL v1.21.1
  * Gerado automaticamente por src/build.mjs
  */
 (() => {
   'use strict';
 
 // --- src/core/constants.js ---
-const VERSION = '1.20.2';const HUD_HOST_ID = 'pih-companion-root';const ECO_STYLE_ID = 'pih-companion-eco-style';const STORAGE_KEYS = {
+const VERSION = '1.21.1';const HUD_HOST_ID = 'pih-companion-root';const ECO_STYLE_ID = 'pih-companion-eco-style';const STORAGE_KEYS = {
   CONFIG: 'pih_companion_config_v1',
   LAST_HUNT: 'pih_companion_last_hunt_v1',
   BENCHMARKS: 'pih_companion_benchmarks_v1',
@@ -1338,6 +1338,8 @@ const VERSION = '1.20.2';const HUD_HOST_ID = 'pih-companion-root';const ECO_ST
     targetLevelCap: 25,
     rescueHpPct: 45,
     minTrainHpPct: 75,
+    healWhenAlliesDead: false,
+    healAlliesMode: 'only_strongest_alive', // 'only_strongest_alive' | 'any_dead'
     autoEvolve: false,
     autoStoreDuplicates: false,
     autoUpgradeFromBox: false,
@@ -1562,7 +1564,8 @@ function deepMerge(defaults, saved) {
     }
   }
   return out;
-}function createStorage(win = globalThis.window) {
+}
+function createStorage(win = globalThis.window) {
   const ls = win?.localStorage;
 
   const getRaw = (key) => {
@@ -2096,19 +2099,23 @@ const computeMaxSafeLevel = (trainerLv, pokeLv, margin = 2) => {
   const t = Number.isFinite(trainerLv) ? trainerLv : p;
   const m = Number.isFinite(margin) ? margin : 0;
   return Math.max(1, Math.min(t, p + m));
-};const getMarkerSignature = (btn, regionName) => {
+};
+const getMarkerSignature = (btn, regionName) => {
   const left = btn.style?.left || '';
   const top = btn.style?.top || '';
   const title = btn.getAttribute?.('title') || btn.getAttribute?.('aria-label') || '';
   const level = parseLevel(btn.textContent) ?? 0;
   return `${regionName}::${level}::${left},${top}::${title}`;
-};const isTravelConfirmText = (txt) => {
+};
+const isTravelConfirmText = (txt) => {
   const t = normalizeText(txt);
   return t === 'ir' || t.includes('viajar') || t.includes('cacar') || t.includes('entrar');
-};const isMapModalOpen = (dom) => {
+};
+const isMapModalOpen = (dom) => {
   const modal = dom.getVisibleModal();
   return Boolean(modal && dom.$(SEL.mapBar, modal));
-};function findMapOpenButton(dom) {
+};
+function findMapOpenButton(dom) {
   const byId = dom.$('#btn-mapa');
   if (byId && dom.isInteractable(byId)) return byId;
   return (
@@ -2116,7 +2123,8 @@ const computeMaxSafeLevel = (trainerLv, pokeLv, margin = 2) => {
     dom.findMenuButtonByImg('mapa') ||
     dom.findClickableByText('Mapa')
   );
-}async function openMapModal(ctx) {
+}
+async function openMapModal(ctx) {
   const { dom, isAlive } = ctx;
   if (isMapModalOpen(dom)) return dom.getVisibleModal();
   if (dom.getVisibleModal()) await dom.closeActiveModal();
@@ -2128,14 +2136,16 @@ const computeMaxSafeLevel = (trainerLv, pokeLv, margin = 2) => {
   const modal = await dom.waitFor(() => (isMapModalOpen(dom) ? dom.getVisibleModal() : null), 3600, 90, isAlive);
   if (modal) await dom.sleep(dom.randomDelay(200, 320));
   return modal;
-}async function ensureMapViewMode(dom, modal, modeLabel = 'MAPA') {
+}
+async function ensureMapViewMode(dom, modal, modeLabel = 'MAPA') {
   const btns = dom.$$(SEL.mapViewModeBtns, modal);
   const target = btns.find((b) => normalizeText(b.textContent) === normalizeText(modeLabel));
   if (target && !target.classList.contains('on') && dom.isInteractable(target)) {
     target.click();
     await dom.sleep(dom.randomDelay(180, 280));
   }
-}async function applyMapFilters(
+}
+async function applyMapFilters(
   ctx,
   modal,
   { pokemonTypes = [], useTypeAdvantage = false, onlyUnlocked = true, pokedexFilter = null } = {}
@@ -2228,7 +2238,8 @@ const computeMaxSafeLevel = (trainerLv, pokeLv, margin = 2) => {
       }
     }
   }
-}async function collectMapCandidates(
+}
+async function collectMapCandidates(
   ctx,
   modal,
   { poke = null, maxLevelOverride = null, useTypeAdvantage = false, pokedexFilter = null, ascending = false } = {}
@@ -2277,7 +2288,8 @@ const computeMaxSafeLevel = (trainerLv, pokeLv, margin = 2) => {
 
   candidates.sort((a, b) => (ascending ? a.areaLevel - b.areaLevel : b.areaLevel - a.areaLevel));
   return candidates;
-}async function travelToCandidate(ctx, meta) {
+}
+async function travelToCandidate(ctx, meta) {
   const { config, state, dom, isAlive } = ctx;
   if (!meta) return false;
   if (config.capture.shinyGuard && state.shinyOnScreen) return false;
@@ -2378,7 +2390,9 @@ function isCatalogHuntUnlocked(hunt, trainerLevel = 0, unlockedSlugs = []) {
 let speciesCachePromise = null;
 let speciesMapById = new Map();
 let speciesMapByName = new Map();
-let speciesParentOf = new Set();const CATCH_STAGE_FACTOR = Object.freeze({ 20: 2.8669, 40: 3.5745, 100: 4.4681 });const BRANCHED_EVOLUTIONS = Object.freeze({
+let speciesParentOf = new Set();
+const CATCH_STAGE_FACTOR = Object.freeze({ 20: 2.8669, 40: 3.5745, 100: 4.4681 });
+const BRANCHED_EVOLUTIONS = Object.freeze({
   44: [45, 182], // Gloom -> Vileplume / Bellossom
   61: [62, 186], // Poliwhirl -> Poliwrath / Politoed
   79: [80, 199], // Slowpoke -> Slowbro / Slowking
@@ -2389,7 +2403,8 @@ let speciesParentOf = new Set();const CATCH_STAGE_FACTOR = Object.freeze({ 20: 
   290: [291, 292], // Nincada
   361: [362, 478], // Snorunt
   366: [367, 368], // Clamperl
-});const CATCH_BALL_DEFS = Object.freeze([
+});
+const CATCH_BALL_DEFS = Object.freeze([
   { ballId: 1, key: 'poke', short: 'P', dot: '🔴', label: 'Poké Ball', eff: 1 },
   { ballId: 2, key: 'great', short: 'G', dot: '🔵', label: 'Great Ball', eff: 2 },
   { ballId: 3, key: 'super', short: 'S', dot: '🟢', label: 'Super Ball', eff: 3 },
@@ -2400,14 +2415,17 @@ let speciesParentOf = new Set();const CATCH_STAGE_FACTOR = Object.freeze({ 20: 
 /**
  * Carrega o catálogo estático de espécies do próprio domínio do jogo (/assets/creatures.json)
  * apenas 1 vez por sessão para obter os tipos reais (type1/type2) de cada Pokémon das hunts.
- */function getSpeciesCatalogSize() {
+ */
+function getSpeciesCatalogSize() {
   return speciesMapById.size;
-}function getSpeciesRarity(speciesId, name = '') {
+}
+function getSpeciesRarity(speciesId, name = '') {
   const byId = speciesId != null ? speciesMapById.get(Number(speciesId)) : null;
   if (byId?.rarity) return byId.rarity;
   const byName = name ? speciesMapByName.get(normalizeText(name)) : null;
   return byName?.rarity || '';
-}async function loadSpeciesTypeCatalog(fetchFn = globalThis.fetch) {
+}
+async function loadSpeciesTypeCatalog(fetchFn = globalThis.fetch) {
   if (speciesMapById.size > 0) {
     return { byId: speciesMapById, byName: speciesMapByName };
   }
@@ -2471,7 +2489,8 @@ let speciesParentOf = new Set();const CATCH_STAGE_FACTOR = Object.freeze({ 20: 
 /**
  * Calcula o multiplicador de ataque oficial do pokeidle.io (HUNT_AMP: 0, 0.167, 0.333, 1, 2.5, 5.5)
  * considerando o melhor tipo ofensivo do atacante contra os tipos do defensor.
- */function calcMatchupAmp(attackerTypes, defenderTypes) {
+ */
+function calcMatchupAmp(attackerTypes, defenderTypes) {
   const atks = (attackerTypes || []).map(canonicalizeType).filter(Boolean);
   const defs = (defenderTypes || []).map(canonicalizeType).filter(Boolean);
   if (atks.length === 0 || defs.length === 0) return 1;
@@ -2495,7 +2514,8 @@ let speciesParentOf = new Set();const CATCH_STAGE_FACTOR = Object.freeze({ 20: 
  * - offMult: média ponderada do multiplicador de dano que o seu Pokémon causa nos selvagens da hunt
  * - defMult: média ponderada do dano que os selvagens causam no seu Pokémon
  * - score: pontuação combinando XP base do nível × velocidade de abate (offMult) ÷ risco defensivo (defMult)
- */function evaluateHuntForPokemon(
+ */
+function evaluateHuntForPokemon(
   hunt,
   poke,
   { byId = speciesMapById, byName = speciesMapByName, focusMode = 'xp', preferTypeAdvantage = true } = {}
@@ -2574,7 +2594,8 @@ let speciesParentOf = new Set();const CATCH_STAGE_FACTOR = Object.freeze({ 20: 
 
 /**
  * Ranqueia todas as hunts liberadas para o Pokémon ativo (da melhor para a pior).
- */function rankHuntsForPokemon(
+ */
+function rankHuntsForPokemon(
   hunts,
   poke,
   {
@@ -2613,7 +2634,8 @@ let speciesParentOf = new Set();const CATCH_STAGE_FACTOR = Object.freeze({ 20: 
 /**
  * Lista todas as espécies disponíveis nas hunts liberadas, ordenadas alfabeticamente,
  * associando cada espécie à melhor rota liberada onde ela aparece (maior peso de spawn).
- */function listCatchableTargetSpecies(hunts, { trainerLevel = 1, unlockedSlugs = [] } = {}) {
+ */
+function listCatchableTargetSpecies(hunts, { trainerLevel = 1, unlockedSlugs = [] } = {}) {
   const list = Array.isArray(hunts) ? hunts : [];
   const safeTrainerLv = Math.max(1, Number(trainerLevel) || 1);
   const bySpecies = new Map();
@@ -2659,7 +2681,8 @@ let speciesParentOf = new Set();const CATCH_STAGE_FACTOR = Object.freeze({ 20: 
 
 /**
  * Encontra a melhor hunt liberada onde uma espécie-alvo aparece.
- */function findHuntForTargetSpecies(
+ */
+function findHuntForTargetSpecies(
   targetSpecies,
   hunts,
   { trainerLevel = 1, unlockedSlugs = [] } = {}
@@ -2677,7 +2700,8 @@ let speciesParentOf = new Set();const CATCH_STAGE_FACTOR = Object.freeze({ 20: 
  * para uma espécie, seguindo a fórmula oficial do pokeidle.io:
  *   base = 0.0075 * (eficiência / fatorEstágio) * 1.4
  *   chance = min(0.10, max(0.003, base) * boost)
- */function calculateSpeciesCatchChances(
+ */
+function calculateSpeciesCatchChances(
   speciesId,
   speciesName = '',
   { boost = 1, byId = speciesMapById, byName = speciesMapByName, parentOf = speciesParentOf } = {}
@@ -2747,7 +2771,8 @@ let speciesParentOf = new Set();const CATCH_STAGE_FACTOR = Object.freeze({ 20: 
 
 /**
  * Retorna a lista de espécies da hunt atual com suas chances exatas de captura por Pokébola.
- */function getHuntCatchChances(
+ */
+function getHuntCatchChances(
   huntObj,
   { boost = 1, byId = speciesMapById, byName = speciesMapByName, parentOf = speciesParentOf } = {}
 ) {
@@ -2789,7 +2814,9 @@ let speciesParentOf = new Set();const CATCH_STAGE_FACTOR = Object.freeze({ 20: 
 }
 
 // --- src/modules/pokemon-rater.js ---
-const MAX_TOTAL_IV = 186; // 6 stats × 31const RANK_ORDER = ['D', 'C', 'B', 'A', 'S', 'S+'];function meetsMinRank(actualRank, minRank) {
+const MAX_TOTAL_IV = 186; // 6 stats × 31
+const RANK_ORDER = ['D', 'C', 'B', 'A', 'S', 'S+'];
+function meetsMinRank(actualRank, minRank) {
   if (!minRank || minRank === 'any') return true;
   const aIdx = RANK_ORDER.indexOf(actualRank);
   const mIdx = RANK_ORDER.indexOf(minRank);
@@ -2800,7 +2827,8 @@ const MAX_TOTAL_IV = 186; // 6 stats × 31const RANK_ORDER = ['D', 'C', 'B', 'A
 
 /**
  * Extrai a soma total de IVs (0..186) e os 6 IVs individuais quando disponíveis.
- */function extractIvSummary(pk) {
+ */
+function extractIvSummary(pk) {
   if (!pk || typeof pk !== 'object') {
     return { total: null, pct: null, breakdown: null };
   }
@@ -2831,7 +2859,8 @@ const MAX_TOTAL_IV = 186; // 6 stats × 31const RANK_ORDER = ['D', 'C', 'B', 'A
 /**
  * Calcula uma pontuação composta (0..100) e um Rank (S+, S, A, B, C, D) para o Pokémon.
  * Usa a Nota oficial do jogo (`nota`) quando disponível, combinada com IV% (0..186), Qualidade (Q) e Potência (P).
- */function ratePokemonStats(pk) {
+ */
+function ratePokemonStats(pk) {
   if (!pk || typeof pk !== 'object') return null;
 
   const { total: ivTotal, pct: ivPct, breakdown } = extractIvSummary(pk);
@@ -2913,7 +2942,8 @@ const MAX_TOTAL_IV = 186; // 6 stats × 31const RANK_ORDER = ['D', 'C', 'B', 'A
 /**
  * Compara um Pokémon do time com o melhor exemplar da mesma espécie guardado no Box.
  * Retorna mensagem de alerta se houver um exemplar claramente superior no Box.
- */function compareWithBoxBest(teamPk, boxBest) {
+ */
+function compareWithBoxBest(teamPk, boxBest) {
   if (!teamPk || !boxBest || String(teamPk.id) === String(boxBest.id)) return null;
   const cur = ratePokemonStats(teamPk);
   const best = ratePokemonStats(boxBest);
@@ -2942,7 +2972,8 @@ const MAX_TOTAL_IV = 186; // 6 stats × 31const RANK_ORDER = ['D', 'C', 'B', 'A
 
 /**
  * Compara dois Pokémon lado a lado (Nota, Rank, IV Total, 6 IVs individuais, Potência, Qualidade e Nível).
- */function compareTwoPokemons(pkA, pkB) {
+ */
+function compareTwoPokemons(pkA, pkB) {
   if (!pkA || !pkB) return null;
   const rA = ratePokemonStats(pkA);
   const rB = ratePokemonStats(pkB);
@@ -3029,7 +3060,8 @@ const MAX_TOTAL_IV = 186; // 6 stats × 31const RANK_ORDER = ['D', 'C', 'B', 'A
 /**
  * Gera um diagnóstico claro em português explicando POR QUE um Pokémon é bom ou fraco
  * (destacando Potência, Qualidade, IVs e melhores/piores atributos individuais).
- */function diagnosePokemon(pk) {
+ */
+function diagnosePokemon(pk) {
   const rated = ratePokemonStats(pk);
   const reasons = [];
 
@@ -3110,7 +3142,8 @@ function shouldRetreatToSaferRoute(wipeTimestamps, nowMs, maxWipes = 2, windowMi
  * - retorno exato para a última hunt (`lastSlug`)
  * - recuo automático para uma rota mais fraca após wipes repetidos (`retreat: true`)
  * - fallback para a melhor hunt segura do catálogo se nenhuma anterior for conhecida
- */function selectRecoverySlugFromCatalog(
+ */
+function selectRecoverySlugFromCatalog(
   hunts,
   {
     trainerLevel = 1,
@@ -3166,7 +3199,8 @@ function shouldRetreatToSaferRoute(wipeTimestamps, nowMs, maxWipes = 2, windowMi
   // Sem histórico: escolhe a hunt liberada mais alta até o nível do Pokémon ativo
   const safePool = unlocked.filter((h) => h.nivel <= safePokeLv);
   return safePool[0] || unlocked[unlocked.length - 1];
-}function selectRecoveryCandidate(candidates, { lastHunt, lastMeta, pokeLevel, retreat = false } = {}) {
+}
+function selectRecoveryCandidate(candidates, { lastHunt, lastMeta, pokeLevel, retreat = false } = {}) {
   if (!Array.isArray(candidates) || candidates.length === 0) return null;
   const safePokeLv = Number.isFinite(pokeLevel) ? pokeLevel : 1;
 
@@ -3206,7 +3240,8 @@ function shouldRetreatToSaferRoute(wipeTimestamps, nowMs, maxWipes = 2, windowMi
 
   const safeForPoke = candidates.filter((c) => c.areaLevel <= safePokeLv);
   return safeForPoke[0] || candidates[candidates.length - 1];
-}async function healTeamAtCenter(ctx) {
+}
+async function healTeamAtCenter(ctx) {
   const { config, state, dom } = ctx;
   if (!config.centerRecovery.autoHealClick) return false;
 
@@ -3244,14 +3279,16 @@ function shouldRetreatToSaferRoute(wipeTimestamps, nowMs, maxWipes = 2, windowMi
   }
 
   return false;
-}function ensureNativeAutoReturnCheckbox(ctx) {
+}
+function ensureNativeAutoReturnCheckbox(ctx) {
   const { config, dom } = ctx;
   if (!config.centerRecovery.keepNativeAutoReturn) return;
   const chk = dom.$(SEL.autoVoltarHuntChk);
   if (chk && chk.checked === false && dom.isInteractable(chk)) {
     chk.click();
   }
-}async function tickCenterRecovery(ctx, { immediate = false } = {}) {
+}
+async function tickCenterRecovery(ctx, { immediate = false } = {}) {
   const { config, state, dom } = ctx;
   if (!immediate && (config.paused || !config.centerRecovery.enabled)) {
     state.centerDetectedAt = null;
@@ -4593,7 +4630,8 @@ function selectBestBallInDom(ctx, targetBtn) {
  * - 'equilibrar': treina o Pokémon elegível de menor nível, mas resgata (troca pro mais forte) se o HP cair abaixo de rescueHpPct.
  * - 'sazonal': troca para o mais forte que possua o Tipo do Dia Sazonal.
  * - 'meta_nivel': treina o Pokémon ativo até atingir targetLevelCap, depois passa pro próximo abaixo da meta.
- */function chooseNextTeamPokemon(team, active, teamCfg, { trainerLevel = null, huntLevel = 1, dayType = null } = {}) {
+ */
+function chooseNextTeamPokemon(team, active, teamCfg, { trainerLevel = null, huntLevel = 1, dayType = null } = {}) {
   if (!Array.isArray(team) || team.length < 2 || !active) return null;
   const mode = teamCfg?.rotationMode || 'off';
   if (mode === 'off') return null;
@@ -4649,9 +4687,9 @@ function selectBestBallInDom(ctx, targetBtn) {
   }
 
   if (mode === 'equilibrar') {
-    const minSafeLv = Math.max(1, (huntLevel || 1) - 2);
+    // Permite treinar qualquer colega vivo com HP >= minTrainHpPct (o resgate por HP baixo já protege contra morte!)
     const candidates = eligible
-      .filter((p) => p.level >= minSafeLv && p.hpPercent >= (teamCfg.minTrainHpPct || 75))
+      .filter((p) => p.hpPercent >= (teamCfg.minTrainHpPct || 75))
       .sort((a, b) => a.level - b.level || (a.power ?? 0) - (b.power ?? 0));
 
     if (candidates.length > 0 && !candidates[0].isActive && candidates[0].level + 1 < (active.level ?? 1)) {
@@ -4660,14 +4698,99 @@ function selectBestBallInDom(ctx, targetBtn) {
         reason: `⚖️ Equilibrar equipe: treinando ${candidates[0].name} (Nv ${candidates[0].level})`,
       };
     }
-    // Se o ativo está preso num nível onde ninguém mais aguenta e há alguém muito mais forte caso ativo esteja ferido
-    if (activeRow && active.level < minSafeLv && strongest && !strongest.isActive) {
-      return { target: strongest, reason: `🛡️ Rota forte: colocando ${strongest.name} (Nv ${strongest.level})` };
+  }
+
+  return null;
+}
+
+/**
+ * Detecta quando colegas de nível mais baixo desmaiaram OU foram resgatados com HP baixo
+ * (ficando no banco abaixo de minTrainHpPct) enquanto um carry forte (ex: Venusaur Nv 160)
+ * continua segurando a rota sozinho, evitando que a diferença de nível cresça infinitamente.
+ */
+function shouldHealForDeadTeammates(team, teamCfg = {}) {
+  if (!teamCfg?.healWhenAlliesDead) return null;
+  if (!Array.isArray(team) || team.length < 2) return null;
+
+  const rescueHp = Math.max(10, Number(teamCfg.rescueHpPct) || 45);
+  const minTrainHp = Math.max(rescueHp, Number(teamCfg.minTrainHpPct) || 75);
+
+  const isUnable = (p) => {
+    const hp = Number(p.hpPercent);
+    if (!Number.isFinite(hp)) return false;
+    if (hp <= 0) return true;
+    // Se caiu abaixo do resgate, ou está no banco abaixo do mínimo para voltar a treinar
+    if (hp < rescueHp) return true;
+    if (!p.isActive && hp < minTrainHp) return true;
+    return false;
+  };
+
+  const alive = team.filter((p) => p && Number(p.hpPercent) > 0);
+  const unable = team.filter((p) => p && isUnable(p));
+  const ready = team.filter((p) => p && !isUnable(p));
+  const dead = team.filter((p) => p && Number(p.hpPercent) <= 0);
+
+  if (unable.length === 0 || alive.length === 0) return null;
+
+  const mode = teamCfg.healAlliesMode || 'only_strongest_alive';
+  if (mode === 'any_dead') {
+    const woundedOnly = unable.length - dead.length;
+    const statusTxt =
+      dead.length > 0 && woundedOnly > 0
+        ? `${dead.length} desmaiado(s) e ${woundedOnly} ferido(s)`
+        : dead.length > 0
+        ? `${dead.length} colega(s) desmaiado(s)`
+        : `${woundedOnly} colega(s) resgatado(s) c/ HP baixo`;
+    return {
+      shouldHeal: true,
+      deadCount: unable.length,
+      reason: `🏥 ${statusTxt} — indo ao Centro curar p/ equilibrar XP!`,
+    };
+  }
+
+  // Modo 'only_strongest_alive': se só restou 1 Pokémon apto (o carry) enquanto os outros morreram ou foram resgatados!
+  if (ready.length <= 1 && alive.length >= 1) {
+    const carry = ready[0] || alive[0];
+    return {
+      shouldHeal: true,
+      deadCount: unable.length,
+      reason: `🏥 Só ${carry.name} (Nv ${carry.level}) apto — indo ao Centro curar ${unable.length} colega(s)!`,
+    };
+  }
+
+  if (teamCfg.rotationMode === 'meta_nivel') {
+    const cap = Math.max(2, Number(teamCfg.targetLevelCap) || 25);
+    const unableBelowCap = unable.filter((p) => (Number(p.level) || 1) < cap);
+    const readyBelowCap = ready.filter((p) => (Number(p.level) || 1) < cap);
+    if (unableBelowCap.length > 0 && readyBelowCap.length === 0) {
+      return {
+        shouldHeal: true,
+        deadCount: unableBelowCap.length,
+        reason: `🏥 Colegas abaixo da Meta Nv ${cap} sem HP p/ treinar — indo ao Centro curar!`,
+      };
     }
   }
 
   return null;
-}function evaluateEvolutionDialogRows(rows) {
+}
+function pickPostHealTrainee(teamDetails = [], teamCfg = {}) {
+  const alive = (Array.isArray(teamDetails) ? teamDetails : []).filter(
+    (p) => p && p.id != null && (p.hp == null || Number(p.hp) > 0)
+  );
+  if (alive.length < 2) return null;
+
+  if (teamCfg.rotationMode === 'meta_nivel') {
+    const cap = Math.max(2, Number(teamCfg.targetLevelCap) || 25);
+    const belowCap = alive
+      .filter((p) => (Number(p.level) || 1) < cap)
+      .sort((a, b) => (Number(a.level) || 1) - (Number(b.level) || 1));
+    if (belowCap.length > 0) return belowCap[0];
+  }
+
+  const sorted = [...alive].sort((a, b) => (Number(a.level) || 1) - (Number(b.level) || 1));
+  return sorted[0] || null;
+}
+function evaluateEvolutionDialogRows(rows) {
   if (!Array.isArray(rows) || rows.length === 0) {
     return { ok: false, reason: 'requisitos não visíveis' };
   }
@@ -4679,7 +4802,8 @@ function selectBestBallInDom(ctx, targetBtn) {
     return { ok: false, reason: `falta ${missing.map((m) => m.text).join(', ')}` };
   }
   return { ok: true, reason: '' };
-}function tickTeamRotation(ctx) {
+}
+function tickTeamRotation(ctx) {
   const { config, state, dom } = ctx;
   if (config.paused || config.team.rotationMode === 'off') return;
   if (state.modalLock || dom.isInSpecialArena()) return;
@@ -4688,7 +4812,20 @@ function selectBestBallInDom(ctx, targetBtn) {
   if (now - (state.lastTeamSwapAt || 0) < 9000) return;
 
   const active = dom.getActivePokemon();
-  const team = dom.getTeamPokemons();
+  let team = dom.getTeamPokemons();
+  if (team.length < 2 && Array.isArray(state.bridge?.teamDetails) && state.bridge.teamDetails.length >= 2) {
+    const activeId = state.bridge.activeId;
+    team = state.bridge.teamDetails.map((p) => ({
+      id: p.id,
+      name: p.nome || '',
+      level: Number(p.level) || 1,
+      power: 0,
+      types: [],
+      hpPercent: p.maxHp > 0 && p.hp != null ? Math.round((p.hp / p.maxHp) * 100) : 100,
+      isActive: activeId != null && String(p.id) === String(activeId),
+      el: null,
+    }));
+  }
   const hunt = dom.getCurrentHunt();
   const trainerLv = dom.getTrainerInfo()?.level ?? null;
   const dayType = dom.getSeasonalDayType();
@@ -4701,15 +4838,57 @@ function selectBestBallInDom(ctx, targetBtn) {
 
   if (!decision?.target) return;
 
-  const clickEl = dom.$(SEL.teamRowInfo, decision.target.el) || decision.target.el;
-  if (!dom.isVisible(clickEl)) return;
+  const clickEl = decision.target.el ? dom.$(SEL.teamRowInfo, decision.target.el) || decision.target.el : null;
+  if (clickEl && dom.isVisible(clickEl)) {
+    clickEl.click();
+  } else if (state.bridge?.socketReady && decision.target.id != null) {
+    ctx.sendBridgeCmd({ cmd: 'team.active', pokemonId: decision.target.id });
+  } else {
+    return;
+  }
 
-  clickEl.click();
   state.lastTeamSwapAt = now;
   state.stats.teamSwaps++;
   ctx.pushEvent('info', decision.reason);
   ctx.setNote(decision.reason);
-}async function tickAutoEvolve(ctx) {
+}
+function tickTeamHealCheck(ctx) {
+  const { config, state, dom } = ctx;
+  if (!state.alive || config.paused || !config.team.healWhenAlliesDead) return false;
+  if (state.modalLock || dom.isInSpecialArena() || state.shinyOnScreen) return false;
+  if (!state.bridge?.socketReady || state.bridge.noCentro || state.bridge.queue?.active) return false;
+
+  const now = Date.now();
+  // Cooldown mínimo de 25s entre viagens automáticas de cura de colegas
+  if (now - (state.lastAllyHealAt || 0) < 25000) return false;
+
+  const bridgeTeam = state.bridge.teamDetails || [];
+  let team = [];
+  if (bridgeTeam.length >= 2) {
+    const activeId = state.bridge.activeId;
+    team = bridgeTeam.map((p) => ({
+      id: p.id,
+      name: p.nome || '',
+      level: Number(p.level) || 1,
+      hpPercent: p.maxHp > 0 && p.hp != null ? Math.round((p.hp / p.maxHp) * 100) : 100,
+      isActive: activeId != null && String(p.id) === String(activeId),
+    }));
+  } else {
+    team = dom.getTeamPokemons();
+  }
+
+  const check = shouldHealForDeadTeammates(team, config.team);
+  if (!check?.shouldHeal) return false;
+
+  state.lastAllyHealAt = now;
+  state.switchLowestAfterHeal = true;
+  const returnSlug = state.bridge.huntSlug || state.bridge.lastActiveHuntSlug || state.lastHunt?.slug || null;
+  ctx.sendBridgeCmd({ cmd: 'healTrip.start', slug: returnSlug });
+  ctx.pushEvent('info', check.reason);
+  ctx.setNote(check.reason);
+  return true;
+}
+async function tickAutoEvolve(ctx) {
   const { config, state, dom } = ctx;
   if (config.paused || !config.team.autoEvolve) return;
   if (state.modalLock || dom.getVisibleModal() || dom.isInSpecialArena() || state.shinyOnScreen) return;
@@ -4770,7 +4949,8 @@ function selectBestBallInDom(ctx, targetBtn) {
 }
 
 // --- src/modules/duplicate-keeper.js ---
-const pauseMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));const DUPLICATE_CRITERIA = {
+const pauseMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const DUPLICATE_CRITERIA = {
   rank: 'Melhor Rank / Nota',
   iv: 'Maior IV (%)',
   level: 'Maior Nível',
@@ -4803,7 +4983,8 @@ function getMetricVector(pk, criterion) {
   }
   // default: 'rank'
   return [rankScore, nota, ivTotal, potencia, level];
-}function comparePokemonsByCriterion(a, b, criterion = 'rank') {
+}
+function comparePokemonsByCriterion(a, b, criterion = 'rank') {
   const va = getMetricVector(a, criterion);
   const vb = getMetricVector(b, criterion);
   for (let i = 0; i < va.length; i++) {
@@ -4823,7 +5004,8 @@ function formatMetricSummary(pk, criterion) {
 /**
  * Planeja quais Pokémon repetidos devem ser guardados (enviados ao Depósito),
  * mantendo sempre o(s) mais forte(s) conforme o critério escolhido.
- */function planDuplicateStorage({
+ */
+function planDuplicateStorage({
   teamDetails = [],
   collectionDetails = [],
   activeId = null,
@@ -4934,7 +5116,8 @@ function formatMetricSummary(pk, criterion) {
     actions,
     totalDuplicates: actions.length,
   };
-}function getPendingDuplicateCount(ctx) {
+}
+function getPendingDuplicateCount(ctx) {
   const { config, state } = ctx;
   const plan = planDuplicateStorage({
     teamDetails: state.bridge?.teamDetails || [],
@@ -4948,7 +5131,8 @@ function formatMetricSummary(pk, criterion) {
     },
   });
   return plan.totalDuplicates;
-}async function runDuplicateStorage(ctx, { force = false } = {}) {
+}
+async function runDuplicateStorage(ctx, { force = false } = {}) {
   const { config, state, dom, sendBridgeCmd } = ctx;
   if (!state.alive) return { moved: 0 };
   if (!force && (config.paused || !config.team.autoStoreDuplicates)) return { moved: 0 };
@@ -5056,7 +5240,8 @@ function formatMetricSummary(pk, criterion) {
  * Planeja promoções automáticas da Box/Coleção para a Equipe:
  * para cada Pokémon na Equipe, verifica se existe um exemplar da MESMA espécie
  * fora da equipe (Box/Depósito/Coleção) estritamente mais forte segundo o critério escolhido.
- */function planBoxUpgradesForTeam({
+ */
+function planBoxUpgradesForTeam({
   teamDetails = [],
   boxCandidates = [],
   activeId = null,
@@ -5175,7 +5360,8 @@ function getActiveSkipBoxIds(state) {
     else map.delete(id);
   }
   return skip;
-}function getPendingBoxUpgradeCount(ctx) {
+}
+function getPendingBoxUpgradeCount(ctx) {
   const { config, state } = ctx;
   const plan = planBoxUpgradesForTeam({
     teamDetails: state.bridge?.teamDetails || [],
@@ -5188,7 +5374,8 @@ function getActiveSkipBoxIds(state) {
     },
   });
   return plan.totalUpgrades;
-}async function runBoxUpgrades(ctx, { force = false } = {}) {
+}
+async function runBoxUpgrades(ctx, { force = false } = {}) {
   const { config, state, dom, sendBridgeCmd } = ctx;
   if (!state.alive) return { upgraded: 0 };
   if (!force && (config.paused || !config.team.autoUpgradeFromBox)) return { upgraded: 0 };
@@ -5316,7 +5503,8 @@ function getActiveSkipBoxIds(state) {
 // --- src/modules/box-cleaner.js ---
 const pauseCleanMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// Pokédex oficial de Lendários, Míticos, Ultra Beasts e Paradoxos (Gen 1–9)const LEGENDARY_MYTHICAL_DEX = new Set([
+// Pokédex oficial de Lendários, Míticos, Ultra Beasts e Paradoxos (Gen 1–9)
+const LEGENDARY_MYTHICAL_DEX = new Set([
   // Gen 1
   144, 145, 146, 150, 151,
   // Gen 2
@@ -5335,7 +5523,8 @@ const pauseCleanMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   888, 889, 890, 891, 892, 893, 894, 895, 896, 897, 898, 905,
   // Gen 9 (Lendários, Míticos & Paradoxos especiais)
   1001, 1002, 1003, 1004, 1007, 1008, 1009, 1010, 1014, 1015, 1016, 1017, 1020, 1021, 1022, 1023, 1024, 1025,
-]);function baseDexFromSpeciesId(speciesId) {
+]);
+function baseDexFromSpeciesId(speciesId) {
   const id = Number(speciesId);
   if (!Number.isFinite(id) || id <= 0) return null;
   if (id >= 13000 && id < 14000) return id - 13000;
@@ -5344,7 +5533,8 @@ const pauseCleanMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   if (id >= 3000 && id < 4000) return id - 3000;
   if (id >= 4000 && id < 13000) return id % 1000;
   return id;
-}function isMegaSpeciesId(speciesId) {
+}
+function isMegaSpeciesId(speciesId) {
   const id = Number(speciesId);
   if (!Number.isFinite(id) || id <= 0) return false;
   return (id >= 3000 && id < 4000) || (id > 9000 && id < 10000) || (id >= 13000 && id < 14000);
@@ -5353,7 +5543,8 @@ const pauseCleanMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 /**
  * Converte o índice compacto `state.bridge.pokemonMeta` em objetos completos de Pokémon
  * (incluindo os flags de proteção enviados pela ponte).
- */function buildAllPokemonsFromMeta(pokemonMeta = {}) {
+ */
+function buildAllPokemonsFromMeta(pokemonMeta = {}) {
   const out = [];
   if (!pokemonMeta || typeof pokemonMeta !== 'object') return out;
   for (const [id, arr] of Object.entries(pokemonMeta)) {
@@ -5389,7 +5580,8 @@ const pauseCleanMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
  * Retorna a lista de motivos pelos quais um Pokémon NÃO pode ser vendido na limpeza da Box.
- */function getSellProtectionReasons(pk, { protectPotencia4 = true, rarityLookup = getSpeciesRarity } = {}) {
+ */
+function getSellProtectionReasons(pk, { protectPotencia4 = true, rarityLookup = getSpeciesRarity } = {}) {
   const reasons = [];
   if (!pk || typeof pk !== 'object') return ['inválido'];
 
@@ -5440,7 +5632,8 @@ function speciesGroupKey(pk) {
 /**
  * Planeja quais Pokémon do Depósito estão abaixo do Rank mínimo (`minKeepRank`) e podem ser vendidos
  * com segurança — sempre protegendo Equipe, Coleção, Shinies, Lendários, Míticos, Megas, P4/P5, etc.
- */function planBoxCleanup(allPokemons = [], options = {}) {
+ */
+function planBoxCleanup(allPokemons = [], options = {}) {
   const minKeepRank = options.minKeepRank || 'A';
   const protectPotencia4 = options.protectPotencia4 !== false;
   const keepOnePerSpecies = options.keepOnePerSpecies !== false;
@@ -5524,7 +5717,8 @@ function speciesGroupKey(pk) {
     keptByRankCount,
     keptSpeciesGuardCount,
   };
-}function getBoxCleanupPreview(ctx) {
+}
+function getBoxCleanupPreview(ctx) {
   const { config, state } = ctx;
   const all = buildAllPokemonsFromMeta(state.bridge?.pokemonMeta || {});
   return planBoxCleanup(all, {
@@ -5532,7 +5726,8 @@ function speciesGroupKey(pk) {
     protectPotencia4: config.team.cleanProtectPotencia4 !== false,
     keepOnePerSpecies: config.team.cleanKeepOnePerSpecies !== false,
   });
-}async function runBoxCleanup(ctx, { force = false } = {}) {
+}
+async function runBoxCleanup(ctx, { force = false } = {}) {
   const { config, state, dom, sendBridgeCmd } = ctx;
   if (!state.alive) return { sold: 0 };
   if (!force && (config.paused || !config.team.autoCleanBox)) return { sold: 0 };
@@ -5613,7 +5808,8 @@ function applyEcoMode(doc, enabled) {
     }
   `;
   (doc.head || doc.documentElement).appendChild(style);
-}async function tickDailyPass(ctx, force = false) {
+}
+async function tickDailyPass(ctx, force = false) {
   const { config, state, dom, storage } = ctx;
   if (!force && (config.paused || !config.extras.autoDailyPass)) return;
   if (state.modalLock || dom.isInSpecialArena() || state.shinyOnScreen) return;
@@ -5652,7 +5848,8 @@ function applyEcoMode(doc, enabled) {
       await dom.closeActiveModal();
     }
   }, { force });
-}async function tickFreePrey(ctx, force = false) {
+}
+async function tickFreePrey(ctx, force = false) {
   const { config, state, dom, storage } = ctx;
   if (!force && (config.paused || !config.extras.autoFreePrey)) return;
   if (state.modalLock || dom.isInSpecialArena() || state.shinyOnScreen) return;
@@ -5727,7 +5924,8 @@ function applyEcoMode(doc, enabled) {
       await dom.closeActiveModal();
     }
   }, { force });
-}async function hopTopCatchRoute(ctx, force = false) {
+}
+async function hopTopCatchRoute(ctx, force = false) {
   const { state, dom } = ctx;
   return ctx.withModalLock('Top Catch Hop', async () => {
     const poke = dom.getActivePokemon();
@@ -5763,7 +5961,8 @@ function applyEcoMode(doc, enabled) {
     }
     return ok;
   }, { force });
-}async function goNextManualQueueHunt(ctx) {
+}
+async function goNextManualQueueHunt(ctx) {
   const { config, state, dom, storage } = ctx;
   const entries = parseManualQueue(config.extras.manualQueueText);
   if (entries.length === 0) {
@@ -7769,6 +7968,17 @@ function createHudController(ctx) {
                   <input type="number" id="inp-rescue-hp" min="15" max="85" />
                 </div>
               </div>
+              <div class="tog" id="tog-heal-allies">
+                <span>🏥 Curar no Centro se colegas morrerem/ferirem (anti-gap)</span>
+                <span class="state"></span>
+              </div>
+              <div class="field">
+                <label>Quando voltar ao Centro p/ curar equipe:</label>
+                <select id="sel-heal-allies-mode">
+                  <option value="only_strongest_alive">Só o mais forte apto (outros mortos ou resgatados)</option>
+                  <option value="any_dead">Assim que qualquer colega morrer ou for resgatado</option>
+                </select>
+              </div>
               <div class="tog" id="tog-auto-evolve">
                 <span>Auto-Evoluir Seguro (sem Shiny Stone)</span>
                 <span class="state"></span>
@@ -8286,6 +8496,12 @@ function createHudController(ctx) {
     q('#inp-rescue-hp').addEventListener('change', (e) => {
       config.team.rescueHpPct = Math.max(15, Math.min(85, Number(e.target.value) || 45));
       ctx.saveConfig();
+    });
+    q('#tog-heal-allies').addEventListener('click', () => toggleBool(config.team, 'healWhenAlliesDead'));
+    q('#sel-heal-allies-mode').addEventListener('change', (e) => {
+      config.team.healAlliesMode = e.target.value || 'only_strongest_alive';
+      ctx.saveConfig();
+      render();
     });
     q('#tog-auto-evolve').addEventListener('click', () => toggleBool(config.team, 'autoEvolve'));
     q('#tog-auto-box-up').addEventListener('click', () => toggleBool(config.team, 'autoUpgradeFromBox'));
@@ -8937,6 +9153,8 @@ function createHudController(ctx) {
     setVal('#sel-team-mode', config.team.rotationMode);
     setVal('#inp-team-cap', config.team.targetLevelCap);
     setVal('#inp-rescue-hp', config.team.rescueHpPct);
+    setToggleVisual('#tog-heal-allies', config.team.healWhenAlliesDead);
+    setVal('#sel-heal-allies-mode', config.team.healAlliesMode || 'only_strongest_alive');
     setToggleVisual('#tog-auto-evolve', config.team.autoEvolve);
     setToggleVisual('#tog-auto-box-up', config.team.autoUpgradeFromBox);
     setToggleVisual('#tog-auto-dup', config.team.autoStoreDuplicates);
@@ -9117,6 +9335,8 @@ function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.documen
     observedLogNode: null,
     logObserver: null,
     lastTeamSwapAt: 0,
+    lastAllyHealAt: 0,
+    switchLowestAfterHeal: false,
     nextEvolveCheckAt: 0,
     lastDuplicateRunAt: 0,
     lastBoxUpgradeAt: 0,
@@ -9390,8 +9610,26 @@ function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.documen
     } else if (data.kind === 'healTripDone') {
       state.centerDetectedAt = null;
       state.stats.centerReturns++;
+      state.lastAllyHealAt = Date.now();
       ctx.pushEvent('ok', '🏥 Fila concluída: equipe curada no Centro e de volta à hunt!');
       ctx.setNote('Equipe 100% curada e de volta ao combate!');
+      if (
+        state.switchLowestAfterHeal ||
+        config.team.healWhenAlliesDead ||
+        config.team.rotationMode === 'equilibrar' ||
+        config.team.rotationMode === 'meta_nivel'
+      ) {
+        state.switchLowestAfterHeal = false;
+        setTimeout(() => {
+          if (!state.alive || config.paused || state.bridge.noCentro) return;
+          const trainee = pickPostHealTrainee(state.bridge.teamDetails || [], config.team);
+          if (trainee && String(trainee.id) !== String(state.bridge.activeId)) {
+            sendBridgeCmd({ cmd: 'team.active', pokemonId: trainee.id });
+            state.lastTeamSwapAt = Date.now();
+            ctx.pushEvent('info', `⚖️ Pós-cura: colocando ${trainee.nome} (Nv ${trainee.level}) para upar!`);
+          }
+        }, 400);
+      }
     } else if (data.kind === 'huntSwitchDone') {
       state.centerDetectedAt = null;
       const cat = state.bridge.hunts.find((h) => h.slug === data.slug);
@@ -9510,11 +9748,12 @@ function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.documen
     }, 1800)
   );
 
-  // Loop médio (5s): rotação de equipe, evolução, promoção do Box, guardar repetidos e auto-compra de bolas
+  // Loop médio (5s): rotação de equipe, cura se colegas morreram, evolução, promoção do Box, guardar repetidos e auto-compra
   state.timers.push(
     setInterval(() => {
       if (!state.alive) return;
       tickTeamRotation(ctx);
+      tickTeamHealCheck(ctx);
       tickAutoBuyBalls(ctx, { force: false });
       void tickAutoEvolve(ctx);
       void runBoxUpgrades(ctx, { force: false });

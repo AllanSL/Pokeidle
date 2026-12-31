@@ -1,4 +1,4 @@
-export const VERSION = '1.20.2';
+export const VERSION = '1.21.1';
 export const HUD_HOST_ID = 'pih-companion-root';
 export const ECO_STYLE_ID = 'pih-companion-eco-style';
 
@@ -228,6 +228,8 @@ export const DEFAULT_CONFIG = {
     targetLevelCap: 25,
     rescueHpPct: 45,
     minTrainHpPct: 75,
+    healWhenAlliesDead: false,
+    healAlliesMode: 'only_strongest_alive', // 'only_strongest_alive' | 'any_dead'
     autoEvolve: false,
     autoStoreDuplicates: false,
     autoUpgradeFromBox: false,

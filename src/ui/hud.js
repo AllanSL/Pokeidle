@@ -375,6 +375,17 @@ export function createHudController(ctx) {
                   <input type="number" id="inp-rescue-hp" min="15" max="85" />
                 </div>
               </div>
+              <div class="tog" id="tog-heal-allies">
+                <span>🏥 Curar no Centro se colegas morrerem/ferirem (anti-gap)</span>
+                <span class="state"></span>
+              </div>
+              <div class="field">
+                <label>Quando voltar ao Centro p/ curar equipe:</label>
+                <select id="sel-heal-allies-mode">
+                  <option value="only_strongest_alive">Só o mais forte apto (outros mortos ou resgatados)</option>
+                  <option value="any_dead">Assim que qualquer colega morrer ou for resgatado</option>
+                </select>
+              </div>
               <div class="tog" id="tog-auto-evolve">
                 <span>Auto-Evoluir Seguro (sem Shiny Stone)</span>
                 <span class="state"></span>
@@ -892,6 +903,12 @@ export function createHudController(ctx) {
     q('#inp-rescue-hp').addEventListener('change', (e) => {
       config.team.rescueHpPct = Math.max(15, Math.min(85, Number(e.target.value) || 45));
       ctx.saveConfig();
+    });
+    q('#tog-heal-allies').addEventListener('click', () => toggleBool(config.team, 'healWhenAlliesDead'));
+    q('#sel-heal-allies-mode').addEventListener('change', (e) => {
+      config.team.healAlliesMode = e.target.value || 'only_strongest_alive';
+      ctx.saveConfig();
+      render();
     });
     q('#tog-auto-evolve').addEventListener('click', () => toggleBool(config.team, 'autoEvolve'));
     q('#tog-auto-box-up').addEventListener('click', () => toggleBool(config.team, 'autoUpgradeFromBox'));
@@ -1543,6 +1560,8 @@ export function createHudController(ctx) {
     setVal('#sel-team-mode', config.team.rotationMode);
     setVal('#inp-team-cap', config.team.targetLevelCap);
     setVal('#inp-rescue-hp', config.team.rescueHpPct);
+    setToggleVisual('#tog-heal-allies', config.team.healWhenAlliesDead);
+    setVal('#sel-heal-allies-mode', config.team.healAlliesMode || 'only_strongest_alive');
     setToggleVisual('#tog-auto-evolve', config.team.autoEvolve);
     setToggleVisual('#tog-auto-box-up', config.team.autoUpgradeFromBox);
     setToggleVisual('#tog-auto-dup', config.team.autoStoreDuplicates);

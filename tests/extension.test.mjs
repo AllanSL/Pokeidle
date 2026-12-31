@@ -37,7 +37,12 @@ import {
   isPocketModeActive,
   isCaptureControlClickable,
 } from '../src/modules/target-capture.js';
-import { chooseNextTeamPokemon, evaluateEvolutionDialogRows } from '../src/modules/team-trainer.js';
+import {
+  chooseNextTeamPokemon,
+  evaluateEvolutionDialogRows,
+  shouldHealForDeadTeammates,
+  pickPostHealTrainee,
+} from '../src/modules/team-trainer.js';
 import { computeLiveMetrics, scoreHuntMetrics, createSessionRecord } from '../src/modules/xp-grind.js';
 import {
   rankHuntsForPokemon,
@@ -293,7 +298,7 @@ test('Treino de Equipe & Telemetria & Bundles dist/*', () => {
 
   const manifest = JSON.parse(fs.readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
   assert.equal(manifest.version, VERSION);
-  assert.equal(manifest.version, '1.20.2');
+  assert.equal(manifest.version, '1.21.1');
 
   for (const rel of ['dist/page-bridge.js', 'dist/content-early.js', 'dist/content.js', 'dist/pokeidle-companion.user.js']) {
     const code = fs.readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8');
@@ -2044,4 +2049,64 @@ test('HUD Shadow DOM: impede propagação de keydown/keypress/keyup em inputs pa
   assert.ok(hudSrc.includes("refs.panel.addEventListener('keydown', stopGameShortcuts)"));
   assert.ok(hudSrc.includes("refs.panel.addEventListener('keypress', stopGameShortcuts)"));
   assert.ok(hudSrc.includes("refs.panel.addEventListener('keyup', stopGameShortcuts)"));
+});
+
+test('Anti-gap de nível: cura no Centro quando só o carry (ex: Venusaur Nv 160) sobra vivo e escolhe o mais fraco pós-cura', () => {
+  const teamOnlyCarryAlive = [
+    { id: 1, name: 'Venusaur', level: 160, hpPercent: 100, isActive: true },
+    { id: 2, name: 'Charmander', level: 36, hpPercent: 0, isActive: false },
+    { id: 3, name: 'Staryu', level: 20, hpPercent: 0, isActive: false },
+  ];
+
+  // Modo 'only_strongest_alive': dispara quando só o Venusaur sobrou vivo
+  const res1 = shouldHealForDeadTeammates(teamOnlyCarryAlive, {
+    healWhenAlliesDead: true,
+    healAlliesMode: 'only_strongest_alive',
+  });
+  assert.ok(res1?.shouldHeal);
+  assert.equal(res1.deadCount, 2);
+
+  // Quando ainda há 2 vivos (Venusaur + Charmander) e 1 morto (Staryu):
+  const teamTwoAlive = [
+    { id: 1, name: 'Venusaur', level: 160, hpPercent: 100, isActive: false },
+    { id: 2, name: 'Charmander', level: 36, hpPercent: 80, isActive: true },
+    { id: 3, name: 'Staryu', level: 20, hpPercent: 0, isActive: false },
+  ];
+  assert.equal(
+    shouldHealForDeadTeammates(teamTwoAlive, { healWhenAlliesDead: true, healAlliesMode: 'only_strongest_alive' }),
+    null
+  );
+  // Mas no modo 'any_dead' já dispara com 1 colega morto!
+  const resAny = shouldHealForDeadTeammates(teamTwoAlive, {
+    healWhenAlliesDead: true,
+    healAlliesMode: 'any_dead',
+  });
+  assert.ok(resAny?.shouldHeal);
+  assert.equal(resAny.deadCount, 1);
+
+  // Caso Resgate HP < 45%: colegas NÃO morreram, mas foram resgatados e ficaram no banco com 30% e 40% HP
+  // enquanto só Venusaur (100%) está apto -> DEVE disparar cura no Centro!
+  const teamRescuedOnlyCarryReady = [
+    { id: 1, name: 'Venusaur', level: 160, hpPercent: 100, isActive: true },
+    { id: 2, name: 'Charmander', level: 36, hpPercent: 32, isActive: false },
+    { id: 3, name: 'Staryu', level: 20, hpPercent: 40, isActive: false },
+  ];
+  const resRescued = shouldHealForDeadTeammates(teamRescuedOnlyCarryReady, {
+    healWhenAlliesDead: true,
+    healAlliesMode: 'only_strongest_alive',
+    rescueHpPct: 45,
+    minTrainHpPct: 75,
+  });
+  assert.ok(resRescued?.shouldHeal, 'Deve ir ao Centro quando colegas foram resgatados (< resgate/minTrainHp) e só sobrou o carry apto!');
+  assert.equal(resRescued.deadCount, 2);
+
+  // Após curar todos no Centro, pickPostHealTrainee escolhe o de menor nível (Staryu Nv 20) p/ upar em vez do Venusaur!
+  const healedTeam = [
+    { id: 1, nome: 'Venusaur', level: 160, hp: 500, maxHp: 500 },
+    { id: 2, nome: 'Charmander', level: 36, hp: 120, maxHp: 120 },
+    { id: 3, nome: 'Staryu', level: 20, hp: 80, maxHp: 80 },
+  ];
+  const next = pickPostHealTrainee(healedTeam, { rotationMode: 'equilibrar' });
+  assert.equal(next.id, 3);
+  assert.equal(next.nome, 'Staryu');
 });

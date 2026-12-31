@@ -13,7 +13,7 @@ import {
   processBridgeCaidos,
   tickAutoBuyBalls,
 } from './modules/target-capture.js';
-import { tickTeamRotation, tickAutoEvolve } from './modules/team-trainer.js';
+import { tickTeamRotation, tickAutoEvolve, tickTeamHealCheck, pickPostHealTrainee } from './modules/team-trainer.js';
 import { runDuplicateStorage, runBoxUpgrades } from './modules/duplicate-keeper.js';
 import { runBoxCleanup } from './modules/box-cleaner.js';
 import { tickDailyPass, tickFreePrey, applyEcoMode } from './modules/extras-qol.js';
@@ -65,6 +65,8 @@ export function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.
     observedLogNode: null,
     logObserver: null,
     lastTeamSwapAt: 0,
+    lastAllyHealAt: 0,
+    switchLowestAfterHeal: false,
     nextEvolveCheckAt: 0,
     lastDuplicateRunAt: 0,
     lastBoxUpgradeAt: 0,
@@ -338,8 +340,26 @@ export function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.
     } else if (data.kind === 'healTripDone') {
       state.centerDetectedAt = null;
       state.stats.centerReturns++;
+      state.lastAllyHealAt = Date.now();
       ctx.pushEvent('ok', '🏥 Fila concluída: equipe curada no Centro e de volta à hunt!');
       ctx.setNote('Equipe 100% curada e de volta ao combate!');
+      if (
+        state.switchLowestAfterHeal ||
+        config.team.healWhenAlliesDead ||
+        config.team.rotationMode === 'equilibrar' ||
+        config.team.rotationMode === 'meta_nivel'
+      ) {
+        state.switchLowestAfterHeal = false;
+        setTimeout(() => {
+          if (!state.alive || config.paused || state.bridge.noCentro) return;
+          const trainee = pickPostHealTrainee(state.bridge.teamDetails || [], config.team);
+          if (trainee && String(trainee.id) !== String(state.bridge.activeId)) {
+            sendBridgeCmd({ cmd: 'team.active', pokemonId: trainee.id });
+            state.lastTeamSwapAt = Date.now();
+            ctx.pushEvent('info', `⚖️ Pós-cura: colocando ${trainee.nome} (Nv ${trainee.level}) para upar!`);
+          }
+        }, 400);
+      }
     } else if (data.kind === 'huntSwitchDone') {
       state.centerDetectedAt = null;
       const cat = state.bridge.hunts.find((h) => h.slug === data.slug);
@@ -458,11 +478,12 @@ export function bootPokeIdleCompanion(win = globalThis.window, doc = globalThis.
     }, 1800)
   );
 
-  // Loop médio (5s): rotação de equipe, evolução, promoção do Box, guardar repetidos e auto-compra de bolas
+  // Loop médio (5s): rotação de equipe, cura se colegas morreram, evolução, promoção do Box, guardar repetidos e auto-compra
   state.timers.push(
     setInterval(() => {
       if (!state.alive) return;
       tickTeamRotation(ctx);
+      tickTeamHealCheck(ctx);
       tickAutoBuyBalls(ctx, { force: false });
       void tickAutoEvolve(ctx);
       void runBoxUpgrades(ctx, { force: false });

@@ -63,9 +63,9 @@ export function chooseNextTeamPokemon(team, active, teamCfg, { trainerLevel = nu
   }
 
   if (mode === 'equilibrar') {
-    const minSafeLv = Math.max(1, (huntLevel || 1) - 2);
+    // Permite treinar qualquer colega vivo com HP >= minTrainHpPct (o resgate por HP baixo já protege contra morte!)
     const candidates = eligible
-      .filter((p) => p.level >= minSafeLv && p.hpPercent >= (teamCfg.minTrainHpPct || 75))
+      .filter((p) => p.hpPercent >= (teamCfg.minTrainHpPct || 75))
       .sort((a, b) => a.level - b.level || (a.power ?? 0) - (b.power ?? 0));
 
     if (candidates.length > 0 && !candidates[0].isActive && candidates[0].level + 1 < (active.level ?? 1)) {
@@ -74,13 +74,98 @@ export function chooseNextTeamPokemon(team, active, teamCfg, { trainerLevel = nu
         reason: `⚖️ Equilibrar equipe: treinando ${candidates[0].name} (Nv ${candidates[0].level})`,
       };
     }
-    // Se o ativo está preso num nível onde ninguém mais aguenta e há alguém muito mais forte caso ativo esteja ferido
-    if (activeRow && active.level < minSafeLv && strongest && !strongest.isActive) {
-      return { target: strongest, reason: `🛡️ Rota forte: colocando ${strongest.name} (Nv ${strongest.level})` };
+  }
+
+  return null;
+}
+
+/**
+ * Detecta quando colegas de nível mais baixo desmaiaram OU foram resgatados com HP baixo
+ * (ficando no banco abaixo de minTrainHpPct) enquanto um carry forte (ex: Venusaur Nv 160)
+ * continua segurando a rota sozinho, evitando que a diferença de nível cresça infinitamente.
+ */
+export function shouldHealForDeadTeammates(team, teamCfg = {}) {
+  if (!teamCfg?.healWhenAlliesDead) return null;
+  if (!Array.isArray(team) || team.length < 2) return null;
+
+  const rescueHp = Math.max(10, Number(teamCfg.rescueHpPct) || 45);
+  const minTrainHp = Math.max(rescueHp, Number(teamCfg.minTrainHpPct) || 75);
+
+  const isUnable = (p) => {
+    const hp = Number(p.hpPercent);
+    if (!Number.isFinite(hp)) return false;
+    if (hp <= 0) return true;
+    // Se caiu abaixo do resgate, ou está no banco abaixo do mínimo para voltar a treinar
+    if (hp < rescueHp) return true;
+    if (!p.isActive && hp < minTrainHp) return true;
+    return false;
+  };
+
+  const alive = team.filter((p) => p && Number(p.hpPercent) > 0);
+  const unable = team.filter((p) => p && isUnable(p));
+  const ready = team.filter((p) => p && !isUnable(p));
+  const dead = team.filter((p) => p && Number(p.hpPercent) <= 0);
+
+  if (unable.length === 0 || alive.length === 0) return null;
+
+  const mode = teamCfg.healAlliesMode || 'only_strongest_alive';
+  if (mode === 'any_dead') {
+    const woundedOnly = unable.length - dead.length;
+    const statusTxt =
+      dead.length > 0 && woundedOnly > 0
+        ? `${dead.length} desmaiado(s) e ${woundedOnly} ferido(s)`
+        : dead.length > 0
+        ? `${dead.length} colega(s) desmaiado(s)`
+        : `${woundedOnly} colega(s) resgatado(s) c/ HP baixo`;
+    return {
+      shouldHeal: true,
+      deadCount: unable.length,
+      reason: `🏥 ${statusTxt} — indo ao Centro curar p/ equilibrar XP!`,
+    };
+  }
+
+  // Modo 'only_strongest_alive': se só restou 1 Pokémon apto (o carry) enquanto os outros morreram ou foram resgatados!
+  if (ready.length <= 1 && alive.length >= 1) {
+    const carry = ready[0] || alive[0];
+    return {
+      shouldHeal: true,
+      deadCount: unable.length,
+      reason: `🏥 Só ${carry.name} (Nv ${carry.level}) apto — indo ao Centro curar ${unable.length} colega(s)!`,
+    };
+  }
+
+  if (teamCfg.rotationMode === 'meta_nivel') {
+    const cap = Math.max(2, Number(teamCfg.targetLevelCap) || 25);
+    const unableBelowCap = unable.filter((p) => (Number(p.level) || 1) < cap);
+    const readyBelowCap = ready.filter((p) => (Number(p.level) || 1) < cap);
+    if (unableBelowCap.length > 0 && readyBelowCap.length === 0) {
+      return {
+        shouldHeal: true,
+        deadCount: unableBelowCap.length,
+        reason: `🏥 Colegas abaixo da Meta Nv ${cap} sem HP p/ treinar — indo ao Centro curar!`,
+      };
     }
   }
 
   return null;
+}
+
+export function pickPostHealTrainee(teamDetails = [], teamCfg = {}) {
+  const alive = (Array.isArray(teamDetails) ? teamDetails : []).filter(
+    (p) => p && p.id != null && (p.hp == null || Number(p.hp) > 0)
+  );
+  if (alive.length < 2) return null;
+
+  if (teamCfg.rotationMode === 'meta_nivel') {
+    const cap = Math.max(2, Number(teamCfg.targetLevelCap) || 25);
+    const belowCap = alive
+      .filter((p) => (Number(p.level) || 1) < cap)
+      .sort((a, b) => (Number(a.level) || 1) - (Number(b.level) || 1));
+    if (belowCap.length > 0) return belowCap[0];
+  }
+
+  const sorted = [...alive].sort((a, b) => (Number(a.level) || 1) - (Number(b.level) || 1));
+  return sorted[0] || null;
 }
 
 export function evaluateEvolutionDialogRows(rows) {
@@ -106,7 +191,20 @@ export function tickTeamRotation(ctx) {
   if (now - (state.lastTeamSwapAt || 0) < 9000) return;
 
   const active = dom.getActivePokemon();
-  const team = dom.getTeamPokemons();
+  let team = dom.getTeamPokemons();
+  if (team.length < 2 && Array.isArray(state.bridge?.teamDetails) && state.bridge.teamDetails.length >= 2) {
+    const activeId = state.bridge.activeId;
+    team = state.bridge.teamDetails.map((p) => ({
+      id: p.id,
+      name: p.nome || '',
+      level: Number(p.level) || 1,
+      power: 0,
+      types: [],
+      hpPercent: p.maxHp > 0 && p.hp != null ? Math.round((p.hp / p.maxHp) * 100) : 100,
+      isActive: activeId != null && String(p.id) === String(activeId),
+      el: null,
+    }));
+  }
   const hunt = dom.getCurrentHunt();
   const trainerLv = dom.getTrainerInfo()?.level ?? null;
   const dayType = dom.getSeasonalDayType();
@@ -119,14 +217,56 @@ export function tickTeamRotation(ctx) {
 
   if (!decision?.target) return;
 
-  const clickEl = dom.$(SEL.teamRowInfo, decision.target.el) || decision.target.el;
-  if (!dom.isVisible(clickEl)) return;
+  const clickEl = decision.target.el ? dom.$(SEL.teamRowInfo, decision.target.el) || decision.target.el : null;
+  if (clickEl && dom.isVisible(clickEl)) {
+    clickEl.click();
+  } else if (state.bridge?.socketReady && decision.target.id != null) {
+    ctx.sendBridgeCmd({ cmd: 'team.active', pokemonId: decision.target.id });
+  } else {
+    return;
+  }
 
-  clickEl.click();
   state.lastTeamSwapAt = now;
   state.stats.teamSwaps++;
   ctx.pushEvent('info', decision.reason);
   ctx.setNote(decision.reason);
+}
+
+export function tickTeamHealCheck(ctx) {
+  const { config, state, dom } = ctx;
+  if (!state.alive || config.paused || !config.team.healWhenAlliesDead) return false;
+  if (state.modalLock || dom.isInSpecialArena() || state.shinyOnScreen) return false;
+  if (!state.bridge?.socketReady || state.bridge.noCentro || state.bridge.queue?.active) return false;
+
+  const now = Date.now();
+  // Cooldown mínimo de 25s entre viagens automáticas de cura de colegas
+  if (now - (state.lastAllyHealAt || 0) < 25000) return false;
+
+  const bridgeTeam = state.bridge.teamDetails || [];
+  let team = [];
+  if (bridgeTeam.length >= 2) {
+    const activeId = state.bridge.activeId;
+    team = bridgeTeam.map((p) => ({
+      id: p.id,
+      name: p.nome || '',
+      level: Number(p.level) || 1,
+      hpPercent: p.maxHp > 0 && p.hp != null ? Math.round((p.hp / p.maxHp) * 100) : 100,
+      isActive: activeId != null && String(p.id) === String(activeId),
+    }));
+  } else {
+    team = dom.getTeamPokemons();
+  }
+
+  const check = shouldHealForDeadTeammates(team, config.team);
+  if (!check?.shouldHeal) return false;
+
+  state.lastAllyHealAt = now;
+  state.switchLowestAfterHeal = true;
+  const returnSlug = state.bridge.huntSlug || state.bridge.lastActiveHuntSlug || state.lastHunt?.slug || null;
+  ctx.sendBridgeCmd({ cmd: 'healTrip.start', slug: returnSlug });
+  ctx.pushEvent('info', check.reason);
+  ctx.setNote(check.reason);
+  return true;
 }
 
 export async function tickAutoEvolve(ctx) {
