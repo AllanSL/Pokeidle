@@ -55,6 +55,11 @@ import {
 import { ratePokemonStats, compareWithBoxBest, meetsMinRank, compareTwoPokemons, diagnosePokemon } from '../src/modules/pokemon-rater.js';
 import { planDuplicateStorage, planBoxUpgradesForTeam } from '../src/modules/duplicate-keeper.js';
 import { planBoxCleanup, getSellProtectionReasons } from '../src/modules/box-cleaner.js';
+import {
+  filterPokemonsForExport,
+  formatPokemonsAsMarkdown,
+  formatPokemonsAsCsv,
+} from '../src/modules/pokemon-exporter.js';
 import { syncGameOverlays, parseCardStatsFromText } from '../src/ui/game-overlays.js';
 import { createDomHelpers } from '../src/dom/readers.js';
 
@@ -298,7 +303,7 @@ test('Treino de Equipe & Telemetria & Bundles dist/*', () => {
 
   const manifest = JSON.parse(fs.readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
   assert.equal(manifest.version, VERSION);
-  assert.equal(manifest.version, '1.21.1');
+  assert.equal(manifest.version, '1.22.0');
 
   for (const rel of ['dist/page-bridge.js', 'dist/content-early.js', 'dist/content.js', 'dist/pokeidle-companion.user.js']) {
     const code = fs.readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8');
@@ -2109,4 +2114,42 @@ test('Anti-gap de nível: cura no Centro quando só o carry (ex: Venusaur Nv 160
   const next = pickPostHealTrainee(healedTeam, { rotationMode: 'equilibrar' });
   assert.equal(next.id, 3);
   assert.equal(next.nome, 'Staryu');
+});
+
+test('Exportar Pokémons com Filtro: filtra por espécie, local, Rank e Shiny, ordena por Nota e formata Markdown/CSV', () => {
+  const all = [
+    { id: 1, nome: 'Dratini', level: 54, slot: 4, naColecao: false, shiny: false, potencia: 2, qualidade: 1.57, nota: 2.253, ivs: { hp: 16, atk: 24, def: 15, spAtk: 17, spDef: 12, speed: 14 } },
+    { id: 2, nome: 'Dragonair', level: 40, slot: null, naColecao: true, shiny: false, potencia: 3, qualidade: 1.52, nota: 2.68, ivs: { hp: 22, atk: 29, def: 18, spAtk: 20, spDef: 19, speed: 27 } },
+    { id: 3, nome: 'Dratini', level: 30, slot: null, naColecao: false, shiny: false, potencia: 1, qualidade: 1.02, nota: 0.95, ivs: { hp: 10, atk: 12, def: 8, spAtk: 9, spDef: 11, speed: 10 } },
+    { id: 4, nome: 'Staryu', level: 20, slot: null, naColecao: true, shiny: true, potencia: 2, qualidade: 1.45, nota: 2.72, ivs: { hp: 20, atk: 18, def: 21, spAtk: 28, spDef: 24, speed: 29 } },
+  ];
+
+  // Filtro "dratini, dragonair" + Rank >= A -> retorna Dragonair (id 2, 1º por maior Nota) e Dratini (id 1); exclui Dratini Rank D e Staryu
+  const filtered = filterPokemonsForExport(all, {
+    speciesQuery: 'dratini, dragonair',
+    location: 'all',
+    minRank: 'A',
+    onlyShiny: false,
+  });
+  assert.deepEqual(
+    filtered.map((x) => x.pokemon.id),
+    [2, 1]
+  );
+
+  // Markdown contém cabeçalho, Dragonair e seus IVs individuais (Atk 29, Spe 27)
+  const md = formatPokemonsAsMarkdown(filtered);
+  assert.match(md, /\| Dragonair \| Coleção \| 40 \| S\+/);
+  assert.match(md, /\| 29 \|/);
+
+  // CSV tem BOM UTF-8, cabeçalho e 2 linhas de dados
+  const csv = formatPokemonsAsCsv(filtered);
+  assert.ok(csv.startsWith('\uFEFFid,nome,local,shiny,nivel,rank,nota'));
+  assert.equal(csv.trim().split('\r\n').length, 3);
+
+  // Filtro apenas Shinies -> retorna só Staryu Shiny (id 4)
+  const shinies = filterPokemonsForExport(all, { onlyShiny: true });
+  assert.deepEqual(
+    shinies.map((x) => x.pokemon.id),
+    [4]
+  );
 });

@@ -20,6 +20,7 @@ const MODULE_FILES = [
   'src/modules/team-trainer.js',
   'src/modules/duplicate-keeper.js',
   'src/modules/box-cleaner.js',
+  'src/modules/pokemon-exporter.js',
   'src/modules/extras-qol.js',
   'src/ui/hud-styles.js',
   'src/ui/game-overlays.js',

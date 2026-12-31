@@ -1,12 +1,12 @@
 /**
- * PokeIdle Companion — Grind & QoL v1.21.1
+ * PokeIdle Companion — Grind & QoL v1.22.0
  * Gerado automaticamente por src/build.mjs
  */
 (() => {
   'use strict';
 
 // --- src/core/constants.js ---
-const VERSION = '1.21.1';const HUD_HOST_ID = 'pih-companion-root';const ECO_STYLE_ID = 'pih-companion-eco-style';const STORAGE_KEYS = {
+const VERSION = '1.22.0';const HUD_HOST_ID = 'pih-companion-root';const ECO_STYLE_ID = 'pih-companion-eco-style';const STORAGE_KEYS = {
   CONFIG: 'pih_companion_config_v1',
   LAST_HUNT: 'pih_companion_last_hunt_v1',
   BENCHMARKS: 'pih_companion_benchmarks_v1',
@@ -4665,6 +4665,240 @@ async function runBoxCleanup(ctx, { force = false } = {}) {
   return { sold };
 }
 
+// --- src/modules/pokemon-exporter.js ---
+function getLocationKey(pk) {
+  if (pk.slot != null) return 'team';
+  if (pk.naColecao || pk.colecao || pk.travado) return 'collection';
+  return 'depot';
+}
+
+function getLocationLabel(loc) {
+  if (loc === 'team') return 'Equipe';
+  if (loc === 'collection') return 'Coleção';
+  return 'Depósito';
+}
+
+/**
+ * Filtra e ordena os Pokémon da conta para exportação (Markdown ou CSV).
+ */
+function filterPokemonsForExport(allPokemons = [], filters = {}) {
+  const rawQuery = String(filters.speciesQuery || '').trim();
+  const terms = rawQuery
+    ? rawQuery
+        .split(/[,;\n]+/)
+        .map((t) => normalizeText(t))
+        .filter(Boolean)
+    : [];
+  const location = filters.location || 'all';
+  const minRank = filters.minRank || 'any';
+  const onlyShiny = Boolean(filters.onlyShiny);
+
+  const list = Array.isArray(allPokemons) ? allPokemons : [];
+  const results = [];
+
+  for (const pk of list) {
+    if (!pk || pk.id == null) continue;
+    const loc = getLocationKey(pk);
+
+    if (location !== 'all' && loc !== location) continue;
+    if (onlyShiny && !pk.shiny) continue;
+
+    if (terms.length > 0) {
+      const normName = normalizeText(pk.nome || pk.name || '');
+      if (!terms.some((t) => normName.includes(t))) continue;
+    }
+
+    const rated = ratePokemonStats(pk);
+    if (minRank !== 'any') {
+      if (!rated || !meetsMinRank(rated.rank, minRank)) continue;
+    }
+
+    results.push({
+      pokemon: pk,
+      location: loc,
+      locationLabel: getLocationLabel(loc),
+      rated,
+    });
+  }
+
+  // Ordena do mais forte para o mais fraco (Nota -> Score -> IV Total -> Potência -> Nível)
+  results.sort((a, b) => {
+    const nA = a.rated?.nota ?? -1;
+    const nB = b.rated?.nota ?? -1;
+    if (nB !== nA) return nB - nA;
+    const sA = a.rated?.score ?? -1;
+    const sB = b.rated?.score ?? -1;
+    if (sB !== sA) return sB - sA;
+    const ivA = a.rated?.ivTotal ?? -1;
+    const ivB = b.rated?.ivTotal ?? -1;
+    if (ivB !== ivA) return ivB - ivA;
+    return (Number(b.pokemon.level) || 1) - (Number(a.pokemon.level) || 1);
+  });
+
+  return results;
+}
+
+const fmtPt = (n, dec = 2) =>
+  n != null && Number.isFinite(Number(n)) ? Number(n).toFixed(dec).replace('.', ',') : '—';
+
+/**
+ * Formata a lista filtrada como tabela Markdown compacta (pronta para colar em chat/Discord/análise).
+ */
+function formatPokemonsAsMarkdown(items = []) {
+  if (!Array.isArray(items) || items.length === 0) {
+    return 'Nenhum Pokémon encontrado com os filtros selecionados.';
+  }
+  const header =
+    '| Nome | Local | Nv | Rank | Nota | P | Q | IV | HP | Atk | Def | SpA | SpD | Spe |\n' +
+    '|---|---|---:|:---:|---:|:---:|---:|---:|---:|---:|---:|---:|---:|---:|';
+  const rows = items.map(({ pokemon: pk, locationLabel, rated }) => {
+    const name = `${pk.shiny ? '✨ ' : ''}${pk.nome || `#${pk.id}`}`;
+    const b = rated?.breakdown;
+    const ivCell =
+      rated?.ivTotal != null ? `${rated.ivTotal} (${rated.ivPct}%)` : '—';
+    return `| ${name} | ${locationLabel} | ${pk.level || 1} | ${rated?.rank || '?'} | ${fmtPt(rated?.nota, 3)} | ${rated?.potencia != null ? `P${rated.potencia}` : '—'} | ${fmtPt(rated?.qualidade, 3)} | ${ivCell} | ${b ? b.hp : '—'} | ${b ? b.atk : '—'} | ${b ? b.def : '—'} | ${b ? b.spAtk : '—'} | ${b ? b.spDef : '—'} | ${b ? b.speed : '—'} |`;
+  });
+  return `${header}\n${rows.join('\n')}`;
+}
+
+function csvCell(val) {
+  const s = val == null ? '' : String(val);
+  if (/[",\r\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
+  return s;
+}
+
+/**
+ * Formata a lista filtrada como CSV UTF-8 (com BOM para abrir acentos corretamente no Excel).
+ */
+function formatPokemonsAsCsv(items = []) {
+  const cols = [
+    'id',
+    'nome',
+    'local',
+    'shiny',
+    'nivel',
+    'rank',
+    'nota',
+    'potencia',
+    'qualidade',
+    'iv_total',
+    'iv_pct',
+    'hp',
+    'atk',
+    'def',
+    'spAtk',
+    'spDef',
+    'speed',
+  ];
+  const lines = [cols.join(',')];
+  for (const { pokemon: pk, locationLabel, rated } of items || []) {
+    const b = rated?.breakdown;
+    lines.push(
+      [
+        pk.id,
+        pk.nome || '',
+        locationLabel,
+        pk.shiny ? 'sim' : 'nao',
+        pk.level || 1,
+        rated?.rank || '',
+        rated?.nota != null ? rated.nota.toFixed(3) : '',
+        rated?.potencia != null ? rated.potencia : '',
+        rated?.qualidade != null ? rated.qualidade.toFixed(3) : '',
+        rated?.ivTotal != null ? rated.ivTotal : '',
+        rated?.ivPct != null ? rated.ivPct : '',
+        b ? b.hp : '',
+        b ? b.atk : '',
+        b ? b.def : '',
+        b ? b.spAtk : '',
+        b ? b.spDef : '',
+        b ? b.speed : '',
+      ]
+        .map(csvCell)
+        .join(',')
+    );
+  }
+  return `\uFEFF${lines.join('\r\n')}`;
+}
+function getFilteredExportItems(ctx, filters) {
+  const all = buildAllPokemonsFromMeta(ctx.state.bridge?.pokemonMeta || {});
+  return filterPokemonsForExport(all, filters);
+}
+async function copyFilteredPokemonsToClipboard(ctx, filters) {
+  const items = getFilteredExportItems(ctx, filters);
+  if (items.length === 0) {
+    ctx.setNote('Nenhum Pokémon encontrado com esses filtros para copiar.');
+    return { ok: false, count: 0 };
+  }
+  const text = formatPokemonsAsMarkdown(items);
+  const win = ctx.dom?.win || globalThis.window;
+  const doc = ctx.dom?.doc || globalThis.document;
+
+  let copied = false;
+  try {
+    if (win?.navigator?.clipboard?.writeText) {
+      await win.navigator.clipboard.writeText(text);
+      copied = true;
+    }
+  } catch {
+    // fallback via textarea abaixo
+  }
+
+  if (!copied && doc?.body) {
+    try {
+      const ta = doc.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      doc.body.appendChild(ta);
+      ta.select();
+      copied = doc.execCommand('copy');
+      ta.remove();
+    } catch {
+      copied = false;
+    }
+  }
+
+  if (copied) {
+    ctx.pushEvent('ok', `📋 Tabela copiada com ${items.length} Pokémon (pronta p/ colar!).`);
+    ctx.setNote(`📋 ${items.length} Pokémon copiado(s) p/ área de transferência!`);
+  } else {
+    ctx.setNote('Não foi possível copiar automaticamente — use Baixar CSV.');
+  }
+  return { ok: copied, count: items.length };
+}
+function downloadFilteredPokemonsCsv(ctx, filters) {
+  const items = getFilteredExportItems(ctx, filters);
+  if (items.length === 0) {
+    ctx.setNote('Nenhum Pokémon encontrado com esses filtros para baixar.');
+    return { ok: false, count: 0 };
+  }
+  const csv = formatPokemonsAsCsv(items);
+  const win = ctx.dom?.win || globalThis.window;
+  const doc = ctx.dom?.doc || globalThis.document;
+  if (!win?.URL?.createObjectURL || !doc?.body) return { ok: false, count: 0 };
+
+  const slugPart = normalizeText(filters?.speciesQuery || 'todos')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 32) || 'todos';
+  const datePart = new Date().toISOString().slice(0, 10);
+  const filename = `pokeidle-${slugPart}-${datePart}.csv`;
+
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+  const url = win.URL.createObjectURL(blob);
+  const a = doc.createElement('a');
+  a.href = url;
+  a.download = filename;
+  doc.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => win.URL.revokeObjectURL(url), 1000);
+
+  ctx.pushEvent('ok', `💾 CSV baixado: ${filename} (${items.length} Pokémon).`);
+  ctx.setNote(`💾 CSV baixado com ${items.length} Pokémon!`);
+  return { ok: true, count: items.length, filename };
+}
+
 // --- src/modules/extras-qol.js ---
 function applyEcoMode(doc, enabled) {
   const existing = doc.getElementById(ECO_STYLE_ID);
@@ -6509,6 +6743,12 @@ function createHudController(ctx) {
   let compareIdA = '';
   let compareIdB = '';
   let cleanConfirmUntil = 0;
+  const exportFilters = {
+    speciesQuery: '',
+    location: 'all',
+    minRank: 'any',
+    onlyShiny: false,
+  };
   const refs = {};
 
   const toggleBool = (obj, key) => {
@@ -6941,6 +7181,46 @@ function createHudController(ctx) {
                 Aguardando sincronização do Depósito...
               </div>
               <button class="btn sm warn" id="btn-run-clean">🧹 Vender Elegíveis Agora</button>
+            </div>
+
+            <div class="card">
+              <div class="card-title">
+                <span>📤 Exportar Pokémons (Com Filtro)</span>
+                <span id="lbl-export-count">0 Pokémon</span>
+              </div>
+              <div class="field">
+                <label>Filtrar por Nome / Espécie (ex: Dratini, Dragonair)</label>
+                <input type="text" id="inp-export-species" placeholder="Vazio = todos os Pokémon..." />
+              </div>
+              <div class="grid2">
+                <div class="field">
+                  <label>Local</label>
+                  <select id="sel-export-loc">
+                    <option value="all">Todos (Equipe + Col + Depósito)</option>
+                    <option value="team">Só Equipe</option>
+                    <option value="collection">Só Coleção</option>
+                    <option value="depot">Só Depósito</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label>Rank mínimo</label>
+                  <select id="sel-export-rank">
+                    <option value="any">Qualquer Rank</option>
+                    <option value="B">Rank B ou maior</option>
+                    <option value="A">Rank A ou maior</option>
+                    <option value="S">Rank S ou maior</option>
+                    <option value="S+">Apenas Rank S+</option>
+                  </select>
+                </div>
+              </div>
+              <div class="tog" id="tog-export-shiny">
+                <span>✨ Apenas Shinies</span>
+                <span class="state"></span>
+              </div>
+              <div class="grid2">
+                <button class="btn sm primary" id="btn-export-copy">📋 Copiar Tabela</button>
+                <button class="btn sm" id="btn-export-csv">💾 Baixar CSV</button>
+              </div>
             </div>
           </div>
 
@@ -7430,6 +7710,26 @@ function createHudController(ctx) {
       ctx.setNote(`⚠️ Clique novamente em 6s para confirmar venda de ${preview.toSell.length} Pokémon!`);
       render();
     });
+    q('#inp-export-species').addEventListener('input', (e) => {
+      exportFilters.speciesQuery = e.target.value || '';
+      const count = getFilteredExportItems(ctx, exportFilters).length;
+      const el = q('#lbl-export-count');
+      if (el) el.textContent = `${count} Pokémon`;
+    });
+    q('#sel-export-loc').addEventListener('change', (e) => {
+      exportFilters.location = e.target.value || 'all';
+      render();
+    });
+    q('#sel-export-rank').addEventListener('change', (e) => {
+      exportFilters.minRank = e.target.value || 'any';
+      render();
+    });
+    q('#tog-export-shiny').addEventListener('click', () => {
+      exportFilters.onlyShiny = !exportFilters.onlyShiny;
+      render();
+    });
+    q('#btn-export-copy').addEventListener('click', () => void copyFilteredPokemonsToClipboard(ctx, exportFilters));
+    q('#btn-export-csv').addEventListener('click', () => downloadFilteredPokemonsCsv(ctx, exportFilters));
     q('#sel-cmp-a').addEventListener('change', (e) => {
       compareIdA = e.target.value || '';
       renderCompareResult();
@@ -8077,6 +8377,17 @@ function createHudController(ctx) {
             ? `🧹 Vender ${Math.min(sellCount, 40)} Elegível(is) Agora`
             : '🧹 Vender Elegíveis Agora';
       }
+    }
+
+    // Card: Exportar Pokémons (Com Filtro)
+    setVal('#inp-export-species', exportFilters.speciesQuery);
+    setVal('#sel-export-loc', exportFilters.location);
+    setVal('#sel-export-rank', exportFilters.minRank);
+    setToggleVisual('#tog-export-shiny', exportFilters.onlyShiny);
+    const expCountEl = q('#lbl-export-count');
+    if (expCountEl) {
+      const expCount = getFilteredExportItems(ctx, exportFilters).length;
+      expCountEl.textContent = `${expCount} Pokémon`;
     }
 
     // Dropdowns do Comparador de Pokémons (A vs B)

@@ -22,6 +22,11 @@ import {
   runBoxUpgrades,
 } from '../modules/duplicate-keeper.js';
 import { getBoxCleanupPreview, runBoxCleanup } from '../modules/box-cleaner.js';
+import {
+  getFilteredExportItems,
+  copyFilteredPokemonsToClipboard,
+  downloadFilteredPokemonsCsv,
+} from '../modules/pokemon-exporter.js';
 import { applyEcoMode, tickDailyPass, tickFreePrey, hopTopCatchRoute, goNextManualQueueHunt } from '../modules/extras-qol.js';
 import { tickCenterRecovery } from '../modules/center-recovery.js';
 
@@ -39,6 +44,12 @@ export function createHudController(ctx) {
   let compareIdA = '';
   let compareIdB = '';
   let cleanConfirmUntil = 0;
+  const exportFilters = {
+    speciesQuery: '',
+    location: 'all',
+    minRank: 'any',
+    onlyShiny: false,
+  };
   const refs = {};
 
   const toggleBool = (obj, key) => {
@@ -471,6 +482,46 @@ export function createHudController(ctx) {
                 Aguardando sincronização do Depósito...
               </div>
               <button class="btn sm warn" id="btn-run-clean">🧹 Vender Elegíveis Agora</button>
+            </div>
+
+            <div class="card">
+              <div class="card-title">
+                <span>📤 Exportar Pokémons (Com Filtro)</span>
+                <span id="lbl-export-count">0 Pokémon</span>
+              </div>
+              <div class="field">
+                <label>Filtrar por Nome / Espécie (ex: Dratini, Dragonair)</label>
+                <input type="text" id="inp-export-species" placeholder="Vazio = todos os Pokémon..." />
+              </div>
+              <div class="grid2">
+                <div class="field">
+                  <label>Local</label>
+                  <select id="sel-export-loc">
+                    <option value="all">Todos (Equipe + Col + Depósito)</option>
+                    <option value="team">Só Equipe</option>
+                    <option value="collection">Só Coleção</option>
+                    <option value="depot">Só Depósito</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label>Rank mínimo</label>
+                  <select id="sel-export-rank">
+                    <option value="any">Qualquer Rank</option>
+                    <option value="B">Rank B ou maior</option>
+                    <option value="A">Rank A ou maior</option>
+                    <option value="S">Rank S ou maior</option>
+                    <option value="S+">Apenas Rank S+</option>
+                  </select>
+                </div>
+              </div>
+              <div class="tog" id="tog-export-shiny">
+                <span>✨ Apenas Shinies</span>
+                <span class="state"></span>
+              </div>
+              <div class="grid2">
+                <button class="btn sm primary" id="btn-export-copy">📋 Copiar Tabela</button>
+                <button class="btn sm" id="btn-export-csv">💾 Baixar CSV</button>
+              </div>
             </div>
           </div>
 
@@ -960,6 +1011,26 @@ export function createHudController(ctx) {
       ctx.setNote(`⚠️ Clique novamente em 6s para confirmar venda de ${preview.toSell.length} Pokémon!`);
       render();
     });
+    q('#inp-export-species').addEventListener('input', (e) => {
+      exportFilters.speciesQuery = e.target.value || '';
+      const count = getFilteredExportItems(ctx, exportFilters).length;
+      const el = q('#lbl-export-count');
+      if (el) el.textContent = `${count} Pokémon`;
+    });
+    q('#sel-export-loc').addEventListener('change', (e) => {
+      exportFilters.location = e.target.value || 'all';
+      render();
+    });
+    q('#sel-export-rank').addEventListener('change', (e) => {
+      exportFilters.minRank = e.target.value || 'any';
+      render();
+    });
+    q('#tog-export-shiny').addEventListener('click', () => {
+      exportFilters.onlyShiny = !exportFilters.onlyShiny;
+      render();
+    });
+    q('#btn-export-copy').addEventListener('click', () => void copyFilteredPokemonsToClipboard(ctx, exportFilters));
+    q('#btn-export-csv').addEventListener('click', () => downloadFilteredPokemonsCsv(ctx, exportFilters));
     q('#sel-cmp-a').addEventListener('change', (e) => {
       compareIdA = e.target.value || '';
       renderCompareResult();
@@ -1607,6 +1678,17 @@ export function createHudController(ctx) {
             ? `🧹 Vender ${Math.min(sellCount, 40)} Elegível(is) Agora`
             : '🧹 Vender Elegíveis Agora';
       }
+    }
+
+    // Card: Exportar Pokémons (Com Filtro)
+    setVal('#inp-export-species', exportFilters.speciesQuery);
+    setVal('#sel-export-loc', exportFilters.location);
+    setVal('#sel-export-rank', exportFilters.minRank);
+    setToggleVisual('#tog-export-shiny', exportFilters.onlyShiny);
+    const expCountEl = q('#lbl-export-count');
+    if (expCountEl) {
+      const expCount = getFilteredExportItems(ctx, exportFilters).length;
+      expCountEl.textContent = `${expCount} Pokémon`;
     }
 
     // Dropdowns do Comparador de Pokémons (A vs B)
