@@ -1,4 +1,4 @@
-export const VERSION = '1.22.0';
+export const VERSION = '1.22.1';
 export const HUD_HOST_ID = 'pih-companion-root';
 export const ECO_STYLE_ID = 'pih-companion-eco-style';
 

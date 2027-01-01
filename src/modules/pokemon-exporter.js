@@ -15,16 +15,46 @@ function getLocationLabel(loc) {
 }
 
 /**
+ * Lista todas as espécies distintas que o jogador possui (Equipe + Coleção + Depósito),
+ * ordenadas alfabeticamente com a contagem de exemplares de cada espécie.
+ */
+export function listOwnedSpeciesForExport(allPokemons = []) {
+  const counts = new Map();
+  for (const pk of Array.isArray(allPokemons) ? allPokemons : []) {
+    if (!pk || pk.id == null) continue;
+    const rawName = String(pk.nome || pk.name || '').trim();
+    const key = normalizeText(rawName);
+    if (!key) continue;
+    const cur = counts.get(key);
+    if (cur) {
+      cur.count += 1;
+    } else {
+      counts.set(key, { name: rawName, norm: key, count: 1 });
+    }
+  }
+  return [...counts.values()].sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+}
+
+export function getOwnedSpeciesOptions(ctx) {
+  const all = buildAllPokemonsFromMeta(ctx.state.bridge?.pokemonMeta || {});
+  return listOwnedSpeciesForExport(all);
+}
+
+/**
  * Filtra e ordena os Pokémon da conta para exportação (Markdown ou CSV).
  */
 export function filterPokemonsForExport(allPokemons = [], filters = {}) {
+  const fromArray = Array.isArray(filters.speciesList)
+    ? filters.speciesList.map((t) => normalizeText(t)).filter(Boolean)
+    : [];
   const rawQuery = String(filters.speciesQuery || '').trim();
-  const terms = rawQuery
+  const fromQuery = rawQuery
     ? rawQuery
         .split(/[,;\n]+/)
         .map((t) => normalizeText(t))
         .filter(Boolean)
     : [];
+  const terms = [...new Set([...fromArray, ...fromQuery])];
   const location = filters.location || 'all';
   const minRank = filters.minRank || 'any';
   const onlyShiny = Boolean(filters.onlyShiny);
@@ -216,7 +246,11 @@ export function downloadFilteredPokemonsCsv(ctx, filters) {
   const doc = ctx.dom?.doc || globalThis.document;
   if (!win?.URL?.createObjectURL || !doc?.body) return { ok: false, count: 0 };
 
-  const slugPart = normalizeText(filters?.speciesQuery || 'todos')
+  const nameSource =
+    (Array.isArray(filters?.speciesList) && filters.speciesList.length > 0
+      ? filters.speciesList.join('-')
+      : filters?.speciesQuery) || 'todos';
+  const slugPart = normalizeText(nameSource)
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-|-$/g, '')
     .slice(0, 32) || 'todos';

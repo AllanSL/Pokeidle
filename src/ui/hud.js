@@ -24,6 +24,7 @@ import {
 import { getBoxCleanupPreview, runBoxCleanup } from '../modules/box-cleaner.js';
 import {
   getFilteredExportItems,
+  getOwnedSpeciesOptions,
   copyFilteredPokemonsToClipboard,
   downloadFilteredPokemonsCsv,
 } from '../modules/pokemon-exporter.js';
@@ -41,11 +42,13 @@ export function createHudController(ctx) {
   let lastManualHuntSig = '';
   let lastTargetSpeciesSig = '';
   let lastCompareSig = '';
+  let lastExportSpeciesSig = '';
   let compareIdA = '';
   let compareIdB = '';
   let cleanConfirmUntil = 0;
   const exportFilters = {
     speciesQuery: '',
+    speciesList: [],
     location: 'all',
     minRank: 'any',
     onlyShiny: false,
@@ -490,8 +493,14 @@ export function createHudController(ctx) {
                 <span id="lbl-export-count">0 Pokémon</span>
               </div>
               <div class="field">
-                <label>Filtrar por Nome / Espécie (ex: Dratini, Dragonair)</label>
-                <input type="text" id="inp-export-species" placeholder="Vazio = todos os Pokémon..." />
+                <label>Espécie (selecione ou clique em + para filtrar várias)</label>
+                <div class="row">
+                  <select id="sel-export-species" style="flex:1">
+                    <option value="">— Todas as espécies —</option>
+                  </select>
+                  <button class="btn sm primary" id="btn-export-add-sp" title="Adicionar espécie à lista de filtro">+</button>
+                </div>
+                <div class="exp-chips" id="export-species-chips" style="display:none"></div>
               </div>
               <div class="grid2">
                 <div class="field">
@@ -1011,11 +1020,34 @@ export function createHudController(ctx) {
       ctx.setNote(`⚠️ Clique novamente em 6s para confirmar venda de ${preview.toSell.length} Pokémon!`);
       render();
     });
-    q('#inp-export-species').addEventListener('input', (e) => {
+    q('#sel-export-species').addEventListener('change', (e) => {
       exportFilters.speciesQuery = e.target.value || '';
-      const count = getFilteredExportItems(ctx, exportFilters).length;
-      const el = q('#lbl-export-count');
-      if (el) el.textContent = `${count} Pokémon`;
+      render();
+    });
+    q('#btn-export-add-sp').addEventListener('click', () => {
+      const sel = q('#sel-export-species');
+      const val = (sel?.value || '').trim();
+      if (!val) {
+        ctx.setNote('Escolha uma espécie no menu antes de clicar em +.');
+        return;
+      }
+      if (!exportFilters.speciesList.some((s) => s.toLowerCase() === val.toLowerCase())) {
+        exportFilters.speciesList.push(val);
+      }
+      exportFilters.speciesQuery = '';
+      if (sel) sel.value = '';
+      lastExportSpeciesSig = '';
+      render();
+    });
+    q('#export-species-chips').addEventListener('click', (e) => {
+      const rmBtn = e.target.closest('[data-rm-exp-sp]');
+      if (!rmBtn) return;
+      const idx = Number(rmBtn.dataset.rmExpSp);
+      if (Number.isInteger(idx) && idx >= 0) {
+        exportFilters.speciesList.splice(idx, 1);
+        lastExportSpeciesSig = '';
+        render();
+      }
     });
     q('#sel-export-loc').addEventListener('change', (e) => {
       exportFilters.location = e.target.value || 'all';
@@ -1681,7 +1713,45 @@ export function createHudController(ctx) {
     }
 
     // Card: Exportar Pokémons (Com Filtro)
-    setVal('#inp-export-species', exportFilters.speciesQuery);
+    const expSel = q('#sel-export-species');
+    if (expSel && shadow.activeElement !== expSel) {
+      const ownedSp = getOwnedSpeciesOptions(ctx);
+      const spSig = `${ownedSp.length}|${ownedSp.map((s) => `${s.name}:${s.count}`).join(',')}|${exportFilters.speciesQuery}|${exportFilters.speciesList.join(',')}`;
+      if (spSig !== lastExportSpeciesSig) {
+        lastExportSpeciesSig = spSig;
+        const placeholder =
+          exportFilters.speciesList.length > 0
+            ? '— Adicionar outra espécie —'
+            : '— Todas as espécies —';
+        expSel.innerHTML =
+          `<option value="">${placeholder}</option>` +
+          ownedSp
+            .map((s) => {
+              const selected =
+                exportFilters.speciesQuery &&
+                s.name.toLowerCase() === exportFilters.speciesQuery.toLowerCase()
+                  ? ' selected'
+                  : '';
+              return `<option value="${escapeHtml(s.name)}"${selected}>${escapeHtml(s.name)} (${s.count})</option>`;
+            })
+            .join('');
+      }
+    }
+    const chipsBox = q('#export-species-chips');
+    if (chipsBox) {
+      if (exportFilters.speciesList.length === 0) {
+        chipsBox.style.display = 'none';
+        chipsBox.innerHTML = '';
+      } else {
+        chipsBox.style.display = 'flex';
+        chipsBox.innerHTML = exportFilters.speciesList
+          .map(
+            (sp, i) =>
+              `<span class="exp-chip">${escapeHtml(sp)} <button type="button" data-rm-exp-sp="${i}" title="Remover">×</button></span>`
+          )
+          .join('');
+      }
+    }
     setVal('#sel-export-loc', exportFilters.location);
     setVal('#sel-export-rank', exportFilters.minRank);
     setToggleVisual('#tog-export-shiny', exportFilters.onlyShiny);

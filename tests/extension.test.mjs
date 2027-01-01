@@ -56,6 +56,7 @@ import { ratePokemonStats, compareWithBoxBest, meetsMinRank, compareTwoPokemons,
 import { planDuplicateStorage, planBoxUpgradesForTeam } from '../src/modules/duplicate-keeper.js';
 import { planBoxCleanup, getSellProtectionReasons } from '../src/modules/box-cleaner.js';
 import {
+  listOwnedSpeciesForExport,
   filterPokemonsForExport,
   formatPokemonsAsMarkdown,
   formatPokemonsAsCsv,
@@ -303,7 +304,7 @@ test('Treino de Equipe & Telemetria & Bundles dist/*', () => {
 
   const manifest = JSON.parse(fs.readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
   assert.equal(manifest.version, VERSION);
-  assert.equal(manifest.version, '1.22.0');
+  assert.equal(manifest.version, '1.22.1');
 
   for (const rel of ['dist/page-bridge.js', 'dist/content-early.js', 'dist/content.js', 'dist/pokeidle-companion.user.js']) {
     const code = fs.readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8');
@@ -2152,4 +2153,13 @@ test('Exportar Pokémons com Filtro: filtra por espécie, local, Rank e Shiny, o
     shinies.map((x) => x.pokemon.id),
     [4]
   );
+
+  // Dropdown de espécies possuídas + filtro por múltiplos chips (speciesList)
+  const owned = listOwnedSpeciesForExport(all);
+  assert.deepEqual(
+    owned.map((s) => `${s.name}:${s.count}`),
+    ['Dragonair:1', 'Dratini:2', 'Staryu:1']
+  );
+  const byChips = filterPokemonsForExport(all, { speciesList: ['Dratini', 'Dragonair'] });
+  assert.equal(byChips.length, 3);
 });

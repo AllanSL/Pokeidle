@@ -877,6 +877,39 @@ export const HUD_CSS = `
     letter-spacing: 0;
   }
 
+  /* Export species chips */
+  .exp-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-top: 2px;
+  }
+  .exp-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: rgba(59, 130, 246, 0.2);
+    border: 1px solid rgba(96, 165, 250, 0.45);
+    color: #dbeafe;
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .exp-chip button {
+    border: none;
+    background: transparent;
+    color: #93c5fd;
+    font-size: 12px;
+    font-weight: 800;
+    line-height: 1;
+    cursor: pointer;
+    padding: 0 2px;
+  }
+  .exp-chip button:hover {
+    color: #fca5a5;
+  }
+
   /* Footer status bar */
   .foot {
     padding: 9px 14px;
